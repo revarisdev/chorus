@@ -204,3 +204,23 @@ fn a_missing_level_dat_falls_back_to_the_previous_one() {
     let read = storage.read_level_data().unwrap().expect("the previous level.dat is used");
     assert_eq!((read.seed, read.start_count), (42, 1));
 }
+
+#[test]
+fn unreadable_level_data_is_kept_before_it_is_replaced() {
+    let world = TempWorld::new("level-dat-kept");
+    let (mut storage, data) = twice_saved(&world);
+    let read = |name: &str| std::fs::read(world.0.join(name)).unwrap();
+    std::fs::write(world.0.join("level.dat"), b"first").unwrap();
+    std::fs::write(world.0.join("level.dat_old"), b"second").unwrap();
+    assert!(storage.read_level_data().is_err());
+    assert_eq!((read("level.dat"), read("level.dat_old")), (b"first".to_vec(), b"second".to_vec()));
+
+    storage.write_level_data(&data).unwrap();
+    storage.write_level_data(&data).unwrap();
+    assert_eq!((read("level.dat.corrupt"), read("level.dat_old.corrupt")), (b"first".to_vec(), b"second".to_vec()));
+
+    std::fs::write(world.0.join("level.dat"), b"third").unwrap();
+    storage.write_level_data(&data).unwrap();
+    assert_eq!((read("level.dat.corrupt"), read("level.dat.corrupt2")), (b"first".to_vec(), b"third".to_vec()));
+    assert_eq!(storage.read_level_data().unwrap().unwrap().start_count, 2);
+}

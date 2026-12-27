@@ -196,19 +196,39 @@ pub(super) fn read_level_data(folder: &Path) -> StorageResult<Option<LevelData>>
             }
             Ok(Some(data))
         }
-        (Some(Err(err)), _) | (_, Some(Err(err))) => Err(err),
+        (Some(Err(err)), _) | (_, Some(Err(err))) => {
+            let message = format!("neither level.dat nor level.dat_old can be read ({err}), restore one from a backup, or remove both to start over with the configured seed");
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, message).into())
+        }
         _ => Ok(None),
     }
 }
 
+fn set_aside(path: &Path) -> std::io::Result<()> {
+    let mut kept = path.with_added_extension("corrupt");
+    let mut copies = 1;
+    while kept.try_exists()? {
+        copies += 1;
+        kept = path.with_added_extension(format!("corrupt{copies}"));
+    }
+    std::fs::rename(path, &kept)?;
+    warn!("{} could not be read, keeping it as {}", path.display(), kept.display());
+    Ok(())
+}
+
 pub(super) fn write_level_data(folder: &Path, data: &LevelData) -> StorageResult<()> {
-    let path = folder.join("level.dat");
+    let (path, previous) = (folder.join("level.dat"), folder.join("level.dat_old"));
     let existing = std::fs::read(&path).ok().filter(|bytes| decode_level_data(bytes).is_ok());
     let encoded = encode_level_data(existing.as_deref(), data)?;
     let temporary = folder.join("level.dat.tmp");
     write_synced(&temporary, &encoded)?;
     if existing.is_some() {
-        std::fs::copy(&path, folder.join("level.dat_old"))?;
+        if matches!(read_file(&previous), Some(Err(_))) {
+            set_aside(&previous)?;
+        }
+        std::fs::copy(&path, previous)?;
+    } else if path.try_exists()? {
+        set_aside(&path)?;
     }
     std::fs::rename(&temporary, &path)?;
     std::fs::write(folder.join("levelname.txt"), &data.name)?;
