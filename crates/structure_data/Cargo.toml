@@ -10,5 +10,6 @@ workspace = true
 
 [dependencies]
 bedrock_vanilla.workspace = true
+bevy_tasks.workspace = true
 nbtx.workspace = true
 tracing.workspace = true
