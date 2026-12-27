@@ -777,6 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn a_read_from_before_a_failed_write_sees_it_after_the_database_was_opened_again() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        storage.put(player_key("someone"), b"old".to_vec());
+        storage.flush_blocking().unwrap();
+        disk.set_full(true);
+        storage.put(player_key("someone"), b"new".to_vec());
+        let (reply, replies) = unbounded();
+        storage.request_player("someone", reply);
+        assert!(storage.flush_blocking().is_err());
+
+        disk.set_full(false);
+        storage.flush_blocking().unwrap();
+        settle(&mut storage);
+        assert_eq!(replies.try_recv().unwrap().unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[test]
     fn closing_writes_what_is_left_without_asking_for_spare_space() {
         let registry = registry();
         let disk = FullDisk::default();

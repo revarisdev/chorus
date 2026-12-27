@@ -633,6 +633,8 @@ impl Driver {
             .chain(self.backups.iter_mut().map(|backup| &mut backup.read))
             .chain(self.salvages.iter_mut().flat_map(|salvage| &mut salvage.reads));
         for read in reads {
+            // What is held back may be written, and gone from the overlay, before the new answer arrives.
+            read.held.extend(self.store.held(&read.keys));
             read.ticket = self.store.request(&read.keys);
         }
         self.flush = None;
