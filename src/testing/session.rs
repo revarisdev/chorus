@@ -6,7 +6,7 @@ use crate::level::{DimensionId, levels};
 use crate::network::session::state::SessionState;
 use crate::protocol::{BedrockProtocol, ProtoVersionEnums, ProtoVersionTypes};
 use crate::registry::item_registry::ItemRegistry;
-use bedrock::protocol::v662::enums::{ContainerID, ItemUseInventoryTransactionType, PlayerRespawnState, TextProcessingEventOrigin};
+use bedrock::protocol::v662::enums::{ContainerID, ItemUseInventoryTransactionType, PlayStatus, PlayerRespawnState, TextProcessingEventOrigin};
 use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestChunkRadiusPacket, RequestsEntry, RespawnPacket, SetLocalPlayerAsInitializedPacket};
 use bedrock::protocol::v662::types::{ActorRuntimeID, InventoryTransactionData};
 use bedrock::protocol::v685::packets::ContainerClosePacket;
@@ -298,6 +298,7 @@ fn join(mut app: TestApp) -> Client {
     app.receive(BedrockProtocol::RequestChunkRadiusPacket(RequestChunkRadiusPacket { chunk_radius: 8, max_chunk_radius: 8 }.into()));
     app.ticks(2);
     assert_eq!(app.session_state(), Some(SessionState::Play));
+    assert!(app.sent.iter().any(|sent| is_player_spawn(&sent.packet)), "the client was never told to spawn");
     let actor = app.actor().expect("the player has an actor id");
     app.receive(BedrockProtocol::SetLocalPlayerAsInitializedPacket(
         SetLocalPlayerAsInitializedPacket {
@@ -314,6 +315,10 @@ fn join(mut app: TestApp) -> Client {
         client_tick: 0,
         request_id: -1,
     }
+}
+
+fn is_player_spawn(packet: &BedrockProtocol) -> bool {
+    matches!(packet, BedrockProtocol::PlayStatusPacket(play) if matches!(play.status, PlayStatus::PlayerSpawn))
 }
 
 fn container_opened(app: &TestApp, since: u64) -> Option<ContainerID> {
