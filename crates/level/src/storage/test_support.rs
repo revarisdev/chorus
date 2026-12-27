@@ -21,6 +21,12 @@ impl LevelStorage {
         self.write(batch);
     }
 
+    pub(super) fn delete(&self, key: Vec<u8>) {
+        let mut batch = WriteBatch::new();
+        batch.delete(&key);
+        self.write(batch);
+    }
+
     pub(super) fn get(&mut self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         self.driver.get(key.to_vec())
     }

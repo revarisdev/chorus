@@ -26,15 +26,20 @@ const PLAINS: i32 = 1;
 const TAG_DATA_3D: u8 = 0x2b;
 const TAG_VERSION: u8 = 0x2c;
 const TAG_SUB_CHUNK: u8 = 0x2f;
+const TAG_LEGACY_TERRAIN: u8 = 0x30;
 const TAG_BLOCK_ENTITY: u8 = 0x31;
 const TAG_PENDING_TICKS: u8 = 0x33;
 const TAG_RANDOM_TICKS: u8 = 0x3a;
 const TAG_FINALIZED_STATE: u8 = 0x36;
+/// Held the chunk version before 1.16.100.
+const TAG_OLD_VERSION: u8 = 0x76;
 
 pub(super) fn chunk_keys(dimension: i32, x: i32, z: i32, definition: DimensionDefinition) -> Vec<Vec<u8>> {
     let min = definition.min_sub_chunk_y();
     let mut keys = vec![
         key(dimension, x, z, TAG_VERSION, None),
+        key(dimension, x, z, TAG_OLD_VERSION, None),
+        key(dimension, x, z, TAG_LEGACY_TERRAIN, None),
         key(dimension, x, z, TAG_DATA_3D, None),
         key(dimension, x, z, TAG_BLOCK_ENTITY, None),
         key(dimension, x, z, TAG_PENDING_TICKS, None),
@@ -46,7 +51,7 @@ pub(super) fn chunk_keys(dimension: i32, x: i32, z: i32, definition: DimensionDe
 
 pub(super) fn chunk_position(dimension: i32, key: &[u8]) -> Option<(i32, i32)> {
     let tag_index = if dimension == 0 { 8 } else { 12 };
-    let matches = key.len() == tag_index + 1 && key[tag_index] == TAG_VERSION && (dimension == 0 || key[8..12] == dimension.to_le_bytes());
+    let matches = key.len() == tag_index + 1 && matches!(key[tag_index], TAG_VERSION | TAG_OLD_VERSION) && (dimension == 0 || key[8..12] == dimension.to_le_bytes());
     matches.then(|| (i32::from_le_bytes([key[0], key[1], key[2], key[3]]), i32::from_le_bytes([key[4], key[5], key[6], key[7]])))
 }
 
@@ -263,27 +268,34 @@ impl ChunkCodec {
         Ok(cell.get_or_init(|| bytes.into()))
     }
 
-    pub fn decode_chunk(&self, definition: DimensionDefinition, x: i32, z: i32, values: Vec<Option<Vec<u8>>>) -> StorageResult<Option<Chunk>> {
-        let mut values = values.into_iter();
-        let mut next = || values.next().flatten();
-        if next().is_none() {
-            return Ok(None);
-        }
+    pub fn decode_chunk(&self, definition: DimensionDefinition, x: i32, z: i32, values: &[Option<Vec<u8>>]) -> StorageResult<Option<Chunk>> {
+        let mut values = values.iter();
+        let mut next = || values.next().and_then(Option::as_deref);
+        let (version, old_version, legacy_terrain) = (next(), next(), next());
         let (data_3d, entities, scheduled_ticks, random_ticks) = (next(), next(), next(), next());
+        let stored_sub_chunks: Vec<Option<&[u8]>> = values.map(Option::as_deref).collect();
+        if stored_sub_chunks.iter().all(Option::is_none) {
+            if legacy_terrain.is_some() {
+                return Err(StorageError::Malformed("terrain from before 1.0"));
+            }
+            if version.or(old_version).is_none() {
+                return Ok(None);
+            }
+        }
 
         let min = definition.min_sub_chunk_y();
         let count = definition.sub_chunk_count();
         let biomes = match data_3d {
-            Some(data) => decode_biomes(&data, count)?,
+            Some(data) => decode_biomes(data, count)?,
             None => vec![[PLAINS; 4096]; count],
         };
 
         let mut ids = HashMap::new();
         let mut sub_chunks = Vec::with_capacity(count);
-        for biomes in &biomes {
-            let sub_chunk = match next() {
+        for (biomes, stored) in biomes.iter().zip(stored_sub_chunks) {
+            let sub_chunk = match stored {
                 Some(data) => {
-                    let layers = self.decode_sub_chunk(&data, &mut ids)?;
+                    let layers = self.decode_sub_chunk(data, &mut ids)?;
                     let air = [self.air_id; 4096];
                     SubChunk::from_layers(layers.first().unwrap_or(&air), layers.get(1), biomes, self.air_id)
                 }
@@ -294,7 +306,7 @@ impl ChunkCodec {
 
         let mut block_entities = Vec::new();
         if let Some(data) = entities {
-            let mut reader = data.as_slice();
+            let mut reader = data;
             while !reader.is_empty() {
                 let data: nbtx::Value = nbtx::from_le_bytes(&mut reader)?;
                 let y = match &data {
@@ -311,7 +323,7 @@ impl ChunkCodec {
         let mut pending_ticks = Vec::new();
         for (data, queue) in [(scheduled_ticks, TickQueue::Scheduled), (random_ticks, TickQueue::Random)] {
             if let Some(data) = data {
-                pending_ticks.extend(decode_pending_ticks(&data, queue, |tag| self.resolve_block_tag(tag)));
+                pending_ticks.extend(decode_pending_ticks(data, queue, |tag| self.resolve_block_tag(tag)));
             }
         }
 
@@ -364,6 +376,7 @@ impl ChunkCodec {
         };
         let states = match tag.get("states") {
             Some(nbtx::Value::Compound(states)) => states.clone(),
+            _ if tag.contains_key("val") => return Err(StorageError::Malformed("block state from before 1.13")),
             _ => nbtx::Compound::new(),
         };
         let version = match tag.get("version") {
@@ -729,6 +742,48 @@ mod tests {
         assert_eq!(loaded.get_block(3, 20, 8, 0), Some(carpet.raw()));
         assert_eq!(loaded.get_block(3, 20, 8, 1), Some(water.raw()));
         assert_eq!(loaded.take_pending_ticks().len(), 1);
+    }
+
+    fn stored_chunk(name: &str) -> (TempWorld, LevelStorage, Chunk) {
+        let world = TempWorld::new(name);
+        let registry = registry();
+        let mut storage = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        let original = filled_chunk(&mut Lcg::new(5), registry.air().raw(), &pool(&registry, 12), &[1, 4], 7, 8);
+        storage.save_chunk(DimensionType::Overworld, &original, 0).unwrap();
+        storage.flush_blocking().unwrap();
+        (world, storage, original)
+    }
+
+    fn load(storage: &mut LevelStorage) -> StorageResult<Option<Chunk>> {
+        storage.load_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 7, 8)
+    }
+
+    #[test]
+    fn a_chunk_with_the_old_version_key_loads() {
+        let (_world, mut storage, original) = stored_chunk("old-version-key");
+        storage.put(key(0, 7, 8, TAG_OLD_VERSION, None), vec![19]);
+        storage.delete(key(0, 7, 8, TAG_VERSION, None));
+        assert_eq!(storage.chunk_positions(DimensionType::Overworld).unwrap(), [(7, 8)]);
+        assert_same(&load(&mut storage).unwrap().expect("the chunk is there"), &original);
+    }
+
+    #[test]
+    fn a_chunk_in_a_format_that_is_too_old_is_an_error_instead_of_absent() {
+        let (_world, mut storage, _) = stored_chunk("old-format");
+        storage.put(key(0, 7, 8, TAG_SUB_CHUNK, Some(0)), vec![0; 6145]);
+        assert!(load(&mut storage).is_err());
+        for index in -4..20 {
+            storage.delete(key(0, 7, 8, TAG_SUB_CHUNK, Some(index)));
+        }
+        storage.delete(key(0, 7, 8, TAG_VERSION, None));
+        assert!(load(&mut storage).unwrap().is_none());
+        storage.put(key(0, 7, 8, TAG_LEGACY_TERRAIN, None), vec![0; 83200]);
+        assert!(load(&mut storage).is_err());
+
+        let mut block = Vec::new();
+        let tag = nbtx::Compound::from_iter([("name".into(), nbtx::Value::String("minecraft:wool".into())), ("val".into(), nbtx::Value::Short(14))]);
+        nbtx::to_le_bytes_in(&mut block, &nbtx::Value::Compound(tag)).unwrap();
+        assert!(storage.codec.read_block(&mut block.as_slice(), &mut HashMap::new()).is_err(), "the colour would be lost");
     }
 
     #[test]

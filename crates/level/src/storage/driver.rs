@@ -658,7 +658,7 @@ impl Driver {
     fn decode(&mut self, deadline: Instant) {
         while Instant::now() < deadline {
             let Some(Decode { values, definition, x, z, reply }) = self.decodes.pop_front() else { return };
-            let _ = reply.send((x, z, self.codec.decode_chunk(definition, x, z, values)));
+            let _ = reply.send((x, z, self.codec.decode_chunk(definition, x, z, &values)));
         }
     }
 
@@ -735,7 +735,7 @@ impl Driver {
                     Some(pool) => {
                         let codec = codec.clone();
                         pool.spawn(async move {
-                            let _ = reply.send((x, z, codec.decode_chunk(definition, x, z, values)));
+                            let _ = reply.send((x, z, codec.decode_chunk(definition, x, z, &values)));
                         })
                         .detach();
                     }
