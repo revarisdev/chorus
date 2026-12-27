@@ -285,6 +285,11 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
     }
 
     let saved_ids: HashSet<i64> = chunks.values().flatten().map(|(id, _)| *id).collect();
+    for (chunk, ids) in &mut world.resource_mut::<StoredActorChunks>().0 {
+        if !chunks.contains_key(chunk) {
+            ids.retain(|id| !saved_ids.contains(id));
+        }
+    }
     for (chunk @ (dimension, x, z), entities) in &chunks {
         let Some(dimension_type) = DimensionType::from_id(dimension.0) else { continue };
         let stored = &mut world.resource_mut::<StoredActorChunks>().0;
@@ -504,6 +509,22 @@ mod tests {
         save_all_actors(&mut world);
 
         assert_eq!(stored(&mut world, 1, -1).len(), 1);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_actor_that_crossed_a_border_survives_both_unloads() {
+        let (mut world, directory) = world_with_level("border");
+        let mob = pig(&mut world, 7);
+        load(&mut world, 2, -1);
+        save_all_actors(&mut world);
+        world.get_mut::<Transform>(mob).unwrap().position.x = 36.5;
+
+        unload(&mut world, 2, -1);
+        unload(&mut world, 1, -1);
+
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (0, 1));
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
