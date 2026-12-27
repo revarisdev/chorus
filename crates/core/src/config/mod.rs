@@ -255,6 +255,34 @@ tick_distance = 2"
     }
 
     #[test]
+    fn values_that_cannot_work_are_refused_by_name() {
+        fn refusal<T: ConfigSection>(text: &str) -> String {
+            config(text).register::<T>().err().unwrap_or_else(|| panic!("{text} was accepted")).to_string()
+        }
+        for (error, setting) in [
+            (refusal::<ServerConfig>("[server]\nmax_players = -1"), "max_players"),
+            (refusal::<NetworkConfig>("[network]\nport = 0"), "port"),
+            (refusal::<NetworkConfig>("[network.zlib]\nlevel = 42"), "zlib.level"),
+            (refusal::<LevelConfig>("[level]\nview_distance = -5"), "view_distance"),
+            (refusal::<LevelConfig>("[level.database]\ncompression = 99"), "database.compression"),
+        ] {
+            assert!(error.contains(setting), "{error}");
+        }
+    }
+
+    #[test]
+    fn values_at_the_edge_are_accepted() {
+        assert!(config("[server]\nmax_players = 0\nthreads = 0").register::<ServerConfig>().is_ok());
+        assert!(config("[network]\nport = 1\n[network.zlib]\nlevel = 9").register::<NetworkConfig>().is_ok());
+        assert!(config("[network.zlib]\nlevel = 0").register::<NetworkConfig>().is_ok());
+        assert!(
+            config("[level]\nview_distance = 0\ntick_distance = -1\n[level.database]\ncompression = 0")
+                .register::<LevelConfig>()
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn a_bad_section_names_the_section() {
         let error = config("[example]\nlimit = \"many\"").try_get::<Example>().unwrap_err();
 

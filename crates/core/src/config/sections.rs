@@ -318,16 +318,46 @@ impl Default for DatabaseConfig {
     }
 }
 
+const MAX_COMPRESSION: u8 = 9;
+
+fn check_compression(setting: &str, level: u8) -> Result<(), String> {
+    if level > MAX_COMPRESSION {
+        return Err(format!("{setting} must be between 0 and {MAX_COMPRESSION}, got {level}"));
+    }
+    Ok(())
+}
+
 impl ConfigSection for ServerConfig {
     const NAME: &'static str = "server";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.max_players < 0 {
+            return Err(format!("max_players must not be negative, got {}", self.max_players));
+        }
+        Ok(())
+    }
 }
 
 impl ConfigSection for NetworkConfig {
     const NAME: &'static str = "network";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("port must be between 1 and 65535, got 0".to_owned());
+        }
+        check_compression("zlib.level", self.zlib.level)
+    }
 }
 
 impl ConfigSection for LevelConfig {
     const NAME: &'static str = "level";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.view_distance < 0 {
+            return Err(format!("view_distance must not be negative, got {}", self.view_distance));
+        }
+        check_compression("database.compression", self.database.compression)
+    }
 }
 
 impl ConfigSection for PermissionConfig {
