@@ -324,8 +324,8 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
         deferred.add(*chunk, despawn);
     }
 
-    let mut stored = std::mem::take(&mut world.resource_mut::<StoredActorChunks>().0);
-    let listed: HashSet<i64> = stored.iter().filter(|(chunk, _)| selected(chunk)).flat_map(|(_, list)| &list.live).copied().collect();
+    let lists = &world.resource::<StoredActorChunks>().0;
+    let listed: HashSet<i64> = lists.iter().filter(|(chunk, _)| selected(chunk)).flat_map(|(_, list)| &list.live).copied().collect();
     let actors: Vec<SavedActor> = scan
         .iter(world)
         .filter_map(|(entity, kind, actor, transform, dimension)| {
@@ -351,6 +351,8 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
         homes.insert(id, (written && !unread.contains(&chunk)).then_some(chunk));
     }
 
+    // Not taken earlier, so a panic in a kind's save function leaves the lists in place.
+    let mut stored = std::mem::take(&mut world.resource_mut::<StoredActorChunks>().0);
     let mut changed: HashSet<ActorChunk> = homes.values().flatten().copied().collect();
     for (chunk, list) in &mut stored {
         let before = list.live.len();
@@ -818,6 +820,30 @@ mod tests {
             drop(world);
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+
+    #[test]
+    fn a_save_after_a_panic_while_saving_keeps_the_actors_without_an_entity() {
+        static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let (mut world, directory) = world_with_level("save_panic");
+        world.resource_mut::<ActorRegistry>().register(MOB.storage(
+            |world, entity| {
+                assert!(!BROKEN.swap(false, std::sync::atomic::Ordering::SeqCst), "broken actor");
+                crate::actor::kind::save_actor(world, entity)
+            },
+            crate::actor::kind::load_actor,
+        ));
+        store(&world, 1, -1, &[(5, stored_tag("test:cow", 5))]);
+        load_actors(&mut world);
+        pig(&mut world, 7);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_all_actors(&mut world)));
+        assert!(outcome.is_err());
+
+        save_all_actors(&mut world);
+
+        assert_eq!(stored(&mut world, 1, -1).len(), 2);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
