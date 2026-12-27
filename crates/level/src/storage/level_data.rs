@@ -175,21 +175,29 @@ pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-pub(super) fn read_level_data(folder: &Path) -> StorageResult<Option<LevelData>> {
-    let path = folder.join("level.dat");
-    if !path.exists() {
-        return Ok(None);
+fn read_file(path: &Path) -> Option<StorageResult<LevelData>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(decode_level_data(&bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => Some(Err(err.into())),
     }
-    let current = std::fs::read(&path).map_err(StorageError::from).and_then(|bytes| decode_level_data(&bytes));
-    match current {
-        Ok(data) => Ok(Some(data)),
-        Err(err) => match std::fs::read(folder.join("level.dat_old")).map(|bytes| decode_level_data(&bytes)) {
-            Ok(Ok(data)) => {
-                warn!("level.dat could not be read ({err}), using level.dat_old");
-                Ok(Some(data))
+}
+
+pub(super) fn read_level_data(folder: &Path) -> StorageResult<Option<LevelData>> {
+    let current = read_file(&folder.join("level.dat"));
+    if let Some(Ok(data)) = current {
+        return Ok(Some(data));
+    }
+    match (current, read_file(&folder.join("level.dat_old"))) {
+        (current, Some(Ok(data))) => {
+            match current {
+                Some(Err(err)) => warn!("level.dat could not be read ({err}), using level.dat_old"),
+                _ => warn!("level.dat is missing, using level.dat_old"),
             }
-            _ => Err(err),
-        },
+            Ok(Some(data))
+        }
+        (Some(Err(err)), _) | (_, Some(Err(err))) => Err(err),
+        _ => Ok(None),
     }
 }
 

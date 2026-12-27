@@ -177,25 +177,30 @@ fn the_chorus_compound_survives_in_the_level_data() {
     assert!(storage.read_level_data().unwrap().unwrap().chorus.is_empty());
 }
 
-#[test]
-fn a_damaged_level_dat_falls_back_to_the_previous_one() {
-    let world = TempWorld::new("level-dat-old");
-    let registry = registry();
-    let mut storage = LevelStorage::open(&world.0, &registry, 4).unwrap();
-    let mut data = LevelData {
-        name: "world".to_owned(),
-        seed: 42,
-        spawn: IVec3::new(1, 70, -3),
-        generator: None,
-        start_count: 1,
-        chorus: nbtx::Compound::new(),
-        state: WorldState::default(),
-    };
+fn twice_saved(world: &TempWorld) -> (LevelStorage, LevelData) {
+    let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+    let mut data = LevelData { start_count: 1, ..sample() };
     storage.write_level_data(&data).unwrap();
     data.start_count = 2;
     storage.write_level_data(&data).unwrap();
     assert!(!world.0.join("level.dat.tmp").exists());
+    (storage, data)
+}
+
+#[test]
+fn a_damaged_level_dat_falls_back_to_the_previous_one() {
+    let world = TempWorld::new("level-dat-old");
+    let (mut storage, _) = twice_saved(&world);
     std::fs::write(world.0.join("level.dat"), [1, 2, 3]).unwrap();
+    let read = storage.read_level_data().unwrap().expect("the previous level.dat is used");
+    assert_eq!((read.seed, read.start_count), (42, 1));
+}
+
+#[test]
+fn a_missing_level_dat_falls_back_to_the_previous_one() {
+    let world = TempWorld::new("level-dat-missing");
+    let (mut storage, _) = twice_saved(&world);
+    std::fs::remove_file(world.0.join("level.dat")).unwrap();
     let read = storage.read_level_data().unwrap().expect("the previous level.dat is used");
     assert_eq!((read.seed, read.start_count), (42, 1));
 }
