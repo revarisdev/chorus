@@ -79,6 +79,10 @@ impl ConfigSection for NetherNetConfig {
 #[derive(Resource)]
 struct NetherIdentity(IdentityStore);
 
+/// What the server list shows.
+#[derive(Resource)]
+struct Listing(ServerData);
+
 /// Sessions the server has closed, and when each leaves the wire.
 #[derive(Resource, Default)]
 struct Closing(HashMap<SessionId, Instant>);
@@ -123,6 +127,15 @@ impl Servers<'_> {
         }
     }
 
+    fn set_server_data(&mut self, data: &ServerData) {
+        if let Some(lan) = &mut self.lan {
+            lan.set_server_data(data.clone());
+        }
+        if let Some(http) = &mut self.http {
+            http.set_server_data(data.clone());
+        }
+    }
+
     fn has_sessions(&self) -> bool {
         self.lan.as_ref().is_some_and(|lan| lan.sessions().next().is_some()) || self.http.as_ref().is_some_and(|http| http.sessions().next().is_some())
     }
@@ -144,7 +157,7 @@ impl Plugin for NetherNetPlugin {
                 PreUpdate,
                 (accept, mark_connected, receive, update_latency, wake_pump).chain().after(NetherServerSet).after(NetherHttpServerSet),
             )
-            .add_systems(PostUpdate, send.after(NetworkSystems::Flush))
+            .add_systems(PostUpdate, (send, update_listing.run_if(resource_exists::<Listing>)).after(NetworkSystems::Flush))
             .add_systems(Last, drain.in_set(NetworkSystems::Drain))
             .add_systems(Finish, renew_identity);
     }
@@ -214,7 +227,7 @@ fn bind(server: Res<ServerConfig>, network: Res<NetworkConfig>, level: Res<Level
     }
     if signaler.http() {
         let mut http = NetherHttpServer::bind_with(bind_addr, nethernet.media(bind_addr), |_| {}).expect("failed to bind nethernet http signaler");
-        http.set_server_data(data);
+        http.set_server_data(data.clone());
         let store = IdentityStore::load_or_generate(IDENTITY_PATH).expect("failed to prepare nethernet identity");
         http.set_identity(store.identity().expect("nethernet identity was just validated"));
         commands.insert_resource(NetherIdentity(store));
@@ -226,6 +239,15 @@ fn bind(server: Res<ServerConfig>, network: Res<NetworkConfig>, level: Res<Level
             }
         }
         commands.insert_resource(http);
+    }
+    commands.insert_resource(Listing(data));
+}
+
+fn update_listing(sessions: Query<&Session>, mut listing: ResMut<Listing>, mut servers: Servers) {
+    let players = sessions.iter().filter(|session| session.is_logged_in()).count() as i32;
+    if listing.0.player_count != players {
+        listing.0.player_count = players;
+        servers.set_server_data(&listing.0);
     }
 }
 
@@ -516,6 +538,51 @@ signaler = \"both\"",
         app.insert_resource(server);
         let (client, id) = connected(&mut app, Client::Lan(Box::new(client)));
         (app, client, id)
+    }
+
+    #[test]
+    fn the_server_list_counts_the_players_who_are_on() {
+        use chorus_network::session::state::{SessionState, SessionStateChanged};
+
+        let mut app = app();
+        let server = NetherHttpServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), |_| {}).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        app.insert_resource(server)
+            .insert_resource(Listing(ServerData::new("server".into(), "world".into())))
+            .add_message::<SessionStateChanged>()
+            .add_systems(PostUpdate, update_listing);
+        let listed = |app: &mut App| {
+            app.update();
+            let mut client = NetherHttpClient::new();
+            client.query_server_data(&url).unwrap();
+            until(|| {
+                app.world_mut().resource_mut::<NetherHttpServer>().update();
+                client.update();
+                match client.next_event()? {
+                    NetherHttpClientEvent::ServerData(data) => Some(data.player_count),
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+        let open = |app: &mut App, key: &str| {
+            let (id, network) = (SessionId::new(HTTP, key, false), NetworkConfig::default());
+            let entity = app.world_mut().spawn_empty().id();
+            let session = Session::new(entity, id.clone(), login_config(&ServerConfig::default(), &network, &id), &network.limits);
+            app.world_mut().entity_mut(entity).insert(session);
+            entity
+        };
+        assert_eq!(listed(&mut app), 0);
+
+        let (first, _) = (open(&mut app, "1/1"), open(&mut app, "2/2"));
+        assert_eq!(listed(&mut app), 0);
+
+        app.add_systems(PreUpdate, move |mut sessions: Query<&mut Session>, mut changes: MessageWriter<SessionStateChanged>| {
+            sessions.get_mut(first).unwrap().set_state(SessionState::Resource, &mut changes);
+        });
+        assert_eq!(listed(&mut app), 1);
+
+        app.world_mut().get_mut::<Session>(first).unwrap().close(None);
+        assert_eq!(listed(&mut app), 0);
     }
 
     fn send_reason(app: &mut App, id: &SessionId) {
