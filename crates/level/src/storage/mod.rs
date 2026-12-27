@@ -796,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn closing_tries_again_after_an_attempt_that_failed_before_there_was_space() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        disk.set_full(true);
+        storage.put(player_key("someone"), b"stored".to_vec());
+        assert!(storage.flush_blocking().is_err());
+        storage.driver.leave_failed_attempt();
+
+        disk.set_full(false);
+        storage.close().unwrap();
+        assert_eq!(on_full_disk(&disk).get(&player_key("someone")).unwrap(), Some(b"stored".to_vec()));
+    }
+
+    #[test]
     fn closing_writes_what_is_left_without_asking_for_spare_space() {
         let registry = registry();
         let disk = FullDisk::default();

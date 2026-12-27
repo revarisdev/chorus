@@ -651,16 +651,32 @@ impl Driver {
         while self.store.db.lent_jobs() + self.store.db.lent_io() > 0 {
             self.step_blocking();
         }
+        // An attempt that is already under way can have begun before there was space again.
+        for _ in 0..2 {
+            if let Some(failure) = &mut self.failure {
+                failure.next_try = Instant::now();
+            }
+            loop {
+                self.recover();
+                match self.failure.as_ref().map(|failure| &failure.recovery) {
+                    Some(Recovery::Opening(_)) => self.step_blocking(),
+                    Some(Recovery::Writing) => self.wait_for_writes(),
+                    Some(Recovery::Waiting | Recovery::Closed) => break,
+                    None => return,
+                }
+            }
+        }
+    }
+
+    /// Leaves an attempt to open the database again that has failed, but hasn't been looked at yet.
+    #[cfg(test)]
+    pub(super) fn leave_failed_attempt(&mut self) {
         if let Some(failure) = &mut self.failure {
             failure.next_try = Instant::now();
         }
-        loop {
-            self.recover();
-            match self.failure.as_ref().map(|failure| &failure.recovery) {
-                Some(Recovery::Opening(_)) => self.step_blocking(),
-                Some(Recovery::Writing) => self.wait_for_writes(),
-                Some(Recovery::Waiting | Recovery::Closed) | None => return,
-            }
+        self.recover();
+        while self.store.db.error().is_none() {
+            self.step_blocking();
         }
     }
 
