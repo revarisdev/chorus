@@ -4,11 +4,11 @@ use crate::dimension_type::DimensionType;
 use crate::player_data::PlayerData;
 use crate::tick::PendingTick;
 use bevy_leveldb::compressor::{RawDeflateCompressor, ZlibCompressor};
-use bevy_leveldb::{Drive, LevelDb, MemFiles, Options, Property, WriteBatch};
+use bevy_leveldb::{Drive, Files, LevelDb, MemFiles, Options, Property, WriteBatch};
 use bevy_tasks::AsyncComputeTaskPool;
 use chorus_block::block_registry::BlockRegistry;
 use crossbeam_channel::{Sender, unbounded};
-use driver::{Driver, Request};
+use driver::{Driver, Reopen, Request};
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
@@ -118,6 +118,22 @@ pub enum HoldState {
     Saving,
     Ready,
     Failed,
+}
+
+/// Why the database refuses writes, and how much is kept in memory until it accepts them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteFailure {
+    pub error: String,
+    pub chunks: usize,
+    pub records: usize,
+    pub bytes: usize,
+}
+
+impl Display for WriteFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mebibytes = self.bytes as f64 / (1024.0 * 1024.0);
+        write!(f, "{}; {} chunks ({} records, {mebibytes:.1} MiB) are only in memory", self.error, self.chunks, self.records)
+    }
 }
 
 fn parallel_parts() -> usize {
@@ -299,21 +315,25 @@ impl LevelStorage {
                 "the CURRENT file is missing and a new database would delete the existing tables, restore it from a backup".to_owned(),
             ));
         }
-        let options = options(compression_level).create_if_missing(true);
-        let db = LevelDb::open(&db_path, options).map_err(database_error)?;
-        Self::with_database(db, path, false, registry)
+        let db = LevelDb::open(&db_path, options(compression_level).create_if_missing(true)).map_err(database_error)?;
+        let reopen = Box::new(move || LevelDb::open(&db_path, options(compression_level)).map_err(database_error));
+        Self::with_database(db, path, false, reopen, registry)
     }
 
     /// Opens a copy of the given database files, named as in a world's `db` folder. Nothing is read from or written to disk, and there is no level data.
     pub fn open_in_memory<N: AsRef<Path>>(name: impl Into<PathBuf>, files: impl IntoIterator<Item = (N, Vec<u8>)>, registry: &BlockRegistry, compression_level: u8) -> StorageResult<Self> {
         let files = MemFiles::from_named(files).map_err(database_error)?;
         let name = name.into();
-        let options = options(compression_level).label(name.display().to_string());
-        let db = LevelDb::open_with(files, options).map_err(database_error)?;
-        Self::with_database(db, name, true, registry)
+        Self::open_files(name, files, registry, compression_level)
     }
 
-    fn with_database(mut db: LevelDb, path: PathBuf, in_memory: bool, registry: &BlockRegistry) -> StorageResult<Self> {
+    fn open_files(name: PathBuf, files: impl Files + Clone, registry: &BlockRegistry, compression_level: u8) -> StorageResult<Self> {
+        let label = name.display().to_string();
+        let reopen = Box::new(move || LevelDb::open_with(files.clone(), options(compression_level).label(label.clone())).map_err(database_error));
+        Self::with_database(reopen()?, name, true, reopen, registry)
+    }
+
+    fn with_database(mut db: LevelDb, path: PathBuf, in_memory: bool, reopen: Reopen, registry: &BlockRegistry) -> StorageResult<Self> {
         db.set_queue_writes(true);
         let opened = db.property(Property::NumFilesAtLevel(0));
         db.wait(opened).map_err(database_error)?;
@@ -322,7 +342,7 @@ impl LevelStorage {
         let (sender, requests) = unbounded();
         let codec = Arc::new(ChunkCodec::new(registry, sink));
         let queued_writes = Arc::new(AtomicUsize::new(0));
-        let driver = Driver::new(db, (!in_memory).then(|| path.clone()), codec.clone(), queued_writes.clone(), requests, reports);
+        let driver = Driver::new(db, path.clone(), in_memory, reopen, codec.clone(), queued_writes.clone(), requests, reports);
         let handle = Arc::new(StorageHandle {
             path,
             in_memory,
@@ -369,6 +389,10 @@ impl LevelStorage {
 
     pub fn pending_writes(&self) -> usize {
         self.queued_writes.load(Ordering::Relaxed) + self.driver.pending_writes()
+    }
+
+    pub fn write_failure(&self) -> Option<WriteFailure> {
+        self.driver.write_failure()
     }
 
     pub fn has_work(&self) -> bool {
@@ -661,6 +685,80 @@ mod tests {
         let mut chunk = Chunk::new(x, 0, -4, 24, registry.air().raw(), 1);
         chunk.set_block(1, 10, 1, 0, registry.get_block_id("minecraft:stone").unwrap().raw());
         chunk
+    }
+
+    fn stone_at(storage: &mut LevelStorage, x: i32) -> bool {
+        let overworld = DimensionType::Overworld;
+        storage.load_chunk(overworld, overworld.definition(), x, 0).unwrap().is_some()
+    }
+
+    fn drive_until(storage: &mut LevelStorage, done: impl Fn(&LevelStorage) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(storage) {
+            assert!(Instant::now() < deadline, "still waiting");
+            settle_briefly(storage);
+        }
+    }
+
+    fn on_full_disk(disk: &FullDisk) -> LevelStorage {
+        LevelStorage::open_files("full-disk".into(), disk.clone(), &registry(), 4).unwrap()
+    }
+
+    #[test]
+    fn writes_that_failed_are_kept_and_written_once_the_disk_has_space_again() {
+        let registry = registry();
+        let overworld = DimensionType::Overworld;
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 0), 0).unwrap();
+        storage.flush_blocking().unwrap();
+        assert!(storage.write_failure().is_none());
+
+        disk.set_full(true);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 1), 0).unwrap();
+        let (reply, replies) = unbounded();
+        storage.request_chunk(overworld, overworld.definition(), 1, 0, reply);
+        drive_until(&mut storage, |_| !replies.is_empty());
+        assert!(replies.try_recv().unwrap().2.unwrap().is_some(), "a read after the failed write sees it");
+        storage.save_chunk(overworld, &stone_chunk(&registry, 2), 0).unwrap();
+        drive_until(&mut storage, |storage| storage.write_failure().is_some_and(|failure| failure.chunks == 2));
+        assert!(storage.flush_blocking().is_err(), "the failure is not forgotten");
+        assert!(!storage.is_abandoned());
+
+        disk.set_full(false);
+        storage.flush_blocking().unwrap();
+        assert!(storage.write_failure().is_none());
+        assert_eq!(storage.pending_writes(), 0);
+        assert!((0..3).all(|x| stone_at(&mut storage, x)));
+        storage.close().unwrap();
+        drop(storage);
+        let mut reopened = on_full_disk(&disk);
+        assert!((0..3).all(|x| stone_at(&mut reopened, x)));
+    }
+
+    #[test]
+    fn a_chunk_load_waits_while_the_database_cannot_be_opened_again() {
+        let registry = registry();
+        let overworld = DimensionType::Overworld;
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 0), 0).unwrap();
+        storage.flush_blocking().unwrap();
+        disk.set_full(true);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 1), 0).unwrap();
+        assert!(storage.flush_blocking().is_err());
+
+        let (reply, replies) = unbounded();
+        storage.request_chunk(overworld, overworld.definition(), 0, 0, reply);
+        settle_briefly(&mut storage);
+        assert!(replies.is_empty(), "an error would have the chunk generated anew");
+        disk.set_full(false);
+        storage.flush_blocking().unwrap();
+        drive_until(&mut storage, |_| !replies.is_empty());
+        assert!(replies.try_recv().unwrap().2.unwrap().is_some());
+        assert!(stone_at(&mut storage, 1));
     }
 
     #[test]

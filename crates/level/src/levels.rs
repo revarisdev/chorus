@@ -1,7 +1,7 @@
 use crate::generator::dimension::Dimension;
 use crate::level::Level;
 use crate::light::Light;
-use crate::storage::{LevelStorage, StorageHandle, StorageJobsTask, StorageRequestsTask};
+use crate::storage::{LevelStorage, StorageHandle, StorageJobsTask, StorageRequestsTask, WriteFailure};
 use crate::world_state::WorldState;
 use crate::{BlockUpdated, DimensionId};
 use bevy_ecs::prelude::{Component, Entity, In, MessageWriter, Query, Res, ResMut, Resource, World};
@@ -376,6 +376,13 @@ pub fn save_levels_blocking(world: &mut World) -> usize {
 
 pub fn unsaved_chunks(world: &mut World) -> usize {
     world.query::<&Dimension>().iter(world).map(Dimension::unsaved_count).sum()
+}
+
+pub fn write_failures(world: &World) -> Vec<WriteFailure> {
+    world
+        .get_resource::<OpenStorages>()
+        .map(|open| open.iter().filter_map(LevelStorage::write_failure).collect())
+        .unwrap_or_default()
 }
 
 pub fn default_storage_mut(world: &mut World) -> Option<&mut LevelStorage> {

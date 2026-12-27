@@ -50,6 +50,10 @@ pub(super) fn chunk_position(dimension: i32, key: &[u8]) -> Option<(i32, i32)> {
     matches.then(|| (i32::from_le_bytes([key[0], key[1], key[2], key[3]]), i32::from_le_bytes([key[4], key[5], key[6], key[7]])))
 }
 
+pub(super) fn is_chunk_key(key: &[u8]) -> bool {
+    matches!(key.len(), 9 | 13) && key.last() == Some(&TAG_VERSION)
+}
+
 pub(super) enum Unresolved {
     Unknown(String, nbtx::Compound),
     StateFallback(String, nbtx::Compound),

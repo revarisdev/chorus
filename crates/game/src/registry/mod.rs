@@ -149,7 +149,9 @@ fn autosave(world: &mut World, mut last: Local<Option<Instant>>) {
     if !interval_elapsed(&mut last, world.resource::<LevelConfig>().autosave) {
         return;
     }
-    if let Some(saved) = crate::save::save_world(world, crate::save::SaveMode::Background) {
+    if let Some(saved) = crate::save::save_world(world, crate::save::SaveMode::Background)
+        && crate::level::levels::write_failures(world).is_empty()
+    {
         let _tag = tracing::info_span!("level").entered();
         info!("autosaved {saved} chunks");
     }

@@ -2,11 +2,14 @@ use super::codec::UnresolvedBlocks;
 use super::{LevelStorage, StorageResult};
 use crate::chunk::Chunk;
 use crate::test_util::Lcg;
-use bevy_leveldb::WriteBatch;
+use bevy_leveldb::leveldb::engine::FileId;
+use bevy_leveldb::{Bytes, Error, ErrorKind, Files, LevelDb, MemFiles, Options, WriteBatch};
 use chorus_block::BlockId;
 use chorus_block::block_registry::BlockRegistry;
 use chorus_vanilla_data::DEFINITIONS;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) struct TempWorld(pub(super) PathBuf);
@@ -22,9 +25,94 @@ impl LevelStorage {
         self.driver.get(key.to_vec())
     }
 
+    pub(super) fn create_files(files: &FullDisk) {
+        let mut db = LevelDb::open_with(files.clone(), Options::default().create_if_missing(true)).unwrap();
+        let opened = db.wait_idle();
+        db.wait(opened).unwrap();
+    }
+
     pub(super) fn reported(&mut self) -> UnresolvedBlocks {
         self.driver.collect();
         std::mem::take(&mut self.driver.unresolved)
+    }
+}
+
+/// Files in memory on a disk that can be set full, which fails every write and leaves reads alone.
+#[derive(Clone, Default)]
+pub(super) struct FullDisk {
+    files: MemFiles,
+    full: Arc<AtomicBool>,
+}
+
+impl FullDisk {
+    pub(super) fn set_full(&self, full: bool) {
+        self.full.store(full, Ordering::Relaxed);
+    }
+
+    fn space(&self) -> bevy_leveldb::Result<()> {
+        match self.full.load(Ordering::Relaxed) {
+            true => Err(Error::new(ErrorKind::Io, "no space left")),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Files for FullDisk {
+    type Handle = <MemFiles as Files>::Handle;
+    type Lock = <MemFiles as Files>::Lock;
+
+    fn lock(&self) -> bevy_leveldb::Result<Self::Lock> {
+        self.files.lock()
+    }
+
+    fn list(&self) -> bevy_leveldb::Result<Vec<FileId>> {
+        self.files.list()
+    }
+
+    fn open(&self, file: FileId) -> bevy_leveldb::Result<Self::Handle> {
+        self.files.open(file)
+    }
+
+    fn create(&self, file: FileId) -> bevy_leveldb::Result<Self::Handle> {
+        self.space()?;
+        self.files.create(file)
+    }
+
+    fn open_append(&self, file: FileId) -> bevy_leveldb::Result<Self::Handle> {
+        self.files.open_append(file)
+    }
+
+    fn read_all(&self, file: FileId) -> bevy_leveldb::Result<Bytes> {
+        self.files.read_all(file)
+    }
+
+    fn read(&self, handle: &Self::Handle, offset: u64, len: usize) -> bevy_leveldb::Result<Bytes> {
+        self.files.read(handle, offset, len)
+    }
+
+    fn append(&self, handle: &Self::Handle, data: Vec<u8>) -> bevy_leveldb::Result<Option<Vec<u8>>> {
+        self.space()?;
+        self.files.append(handle, data)
+    }
+
+    fn sync(&self, handle: &Self::Handle) -> bevy_leveldb::Result<()> {
+        self.files.sync(handle)
+    }
+
+    fn rename(&self, from: FileId, to: FileId) -> bevy_leveldb::Result<()> {
+        self.files.rename(from, to)
+    }
+
+    fn remove(&self, file: FileId) -> bevy_leveldb::Result<()> {
+        self.files.remove(file)
+    }
+
+    fn archive(&self, file: FileId) -> bevy_leveldb::Result<()> {
+        self.files.archive(file)
+    }
+
+    fn sync_dir(&self) -> bevy_leveldb::Result<()> {
+        self.files.sync_dir()
     }
 }
 

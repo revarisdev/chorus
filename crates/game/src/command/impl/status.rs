@@ -5,8 +5,9 @@ use crate::command::context::CommandContext;
 use crate::command::parameter::{CommandEnum, CommandParameter};
 use crate::command::report::{Report, Value, duration_text};
 use crate::command::style::CommandStyle;
-use crate::format::{decimal, percent, thousands, tps_tone, usage_tone};
+use crate::format::{Tone, decimal, percent, thousands, tps_tone, usage_tone};
 use crate::level::DimensionId;
+use crate::level::storage::WriteFailure;
 use crate::level::{OpenStorages, levels};
 use crate::network::bandwidth::BandwidthTracker;
 use crate::network::session::Session;
@@ -90,8 +91,9 @@ fn summary(context: &CommandContext, report: &mut Report) {
             report.row("Memory", Value::bytes(stats.resident_bytes));
         }
         let loaded: usize = dimensions.iter().map(|dimension| dimension.chunk_count()).sum();
-        let unsaved: usize = dimensions.iter().map(|dimension| dimension.unsaved_count()).sum();
-        report.row("Chunks", Value::count(loaded).unit("loaded").note(format!("{unsaved} unsaved")));
+        let failures = levels::write_failures(context.world());
+        report.row("Chunks", Value::count(loaded).unit("loaded").note(format!("{} unsaved", unsaved_chunks(context, &failures))));
+        write_failures(report, &failures);
         if let Some(pregen) = context.world().get_resource::<Pregen>() {
             report.row("Pregenerating", pregen.progress());
         }
@@ -205,10 +207,11 @@ fn tasks(context: &CommandContext, report: &mut Report) {
 
 fn storage(context: &CommandContext, report: &mut Report) {
     let level = levels::default_level(context.world());
-    let unsaved: usize = levels::dimensions(context.world()).iter().map(|dimension| dimension.unsaved_count()).sum();
+    let failures = levels::write_failures(context.world());
     report.section("Storage", |report| {
         report.row("Level", Value::new(&level.name).note(format!("seed {}", level.seed)));
-        report.row("Unsaved chunks", Value::count(unsaved));
+        report.row("Unsaved chunks", Value::count(unsaved_chunks(context, &failures)));
+        write_failures(report, &failures);
         match level.storage() {
             Some(storage) => {
                 report.row("Path", storage.path().display().to_string());
@@ -224,6 +227,17 @@ fn storage(context: &CommandContext, report: &mut Report) {
             report.row("Pregenerating", pregen.progress());
         }
     });
+}
+
+fn unsaved_chunks(context: &CommandContext, failures: &[WriteFailure]) -> usize {
+    let dirty: usize = levels::dimensions(context.world()).iter().map(|dimension| dimension.unsaved_count()).sum();
+    dirty + failures.iter().map(|failure| failure.chunks).sum::<usize>()
+}
+
+fn write_failures(report: &mut Report, failures: &[WriteFailure]) {
+    for failure in failures {
+        report.row("Not being saved", Value::new(failure.to_string()).tone(Tone::Critical));
+    }
 }
 
 fn tps_value(tps: f64) -> Value {

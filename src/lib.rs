@@ -73,7 +73,9 @@ pub fn shutdown(world: &mut bevy_ecs::prelude::World) {
     if save::resume_saves(world) {
         info!("resumed held saves before exiting");
     }
-    if let Some(saved) = save::save_world(world, save::SaveMode::Blocking) {
+    if let Some(saved) = save::save_world(world, save::SaveMode::Blocking)
+        && level::levels::write_failures(world).is_empty()
+    {
         info!("saved {saved} chunks before exiting");
     }
     if let Some(mut open) = world.get_resource_mut::<level::OpenStorages>() {
