@@ -134,6 +134,18 @@ fn options(compression_level: u8) -> Options {
         .compressor(RawDeflateCompressor::new(compression_level))
 }
 
+fn has_orphaned_tables(db_path: &Path) -> std::io::Result<bool> {
+    if db_path.join("CURRENT").try_exists()? {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(db_path)? {
+        if entry?.path().extension().is_some_and(|extension| extension == "ldb" || extension == "sst") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub struct StorageHandle {
     path: PathBuf,
     in_memory: bool,
@@ -282,6 +294,11 @@ impl LevelStorage {
         let path = path.as_ref().to_path_buf();
         let db_path = path.join("db");
         std::fs::create_dir_all(&db_path)?;
+        if has_orphaned_tables(&db_path)? {
+            return Err(StorageError::Database(
+                "the CURRENT file is missing and a new database would delete the existing tables, restore it from a backup".to_owned(),
+            ));
+        }
         let options = options(compression_level).create_if_missing(true);
         let db = LevelDb::open(&db_path, options).map_err(database_error)?;
         Self::with_database(db, path, false, registry)
@@ -478,6 +495,37 @@ mod tests {
 
         let loaded = replies.try_recv().unwrap().3.unwrap();
         assert_eq!((loaded.ids, loaded.entities, loaded.unreadable), (vec![9], vec![actor], vec![7]));
+    }
+
+    #[test]
+    fn a_database_without_current_is_refused_unless_its_logs_hold_everything() {
+        let world = TempWorld::new("no-current");
+        let registry = registry();
+        let (db, current) = (world.0.join("db"), world.0.join("db/CURRENT"));
+        let storage = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        storage.put(player_key("someone"), b"stored".to_vec());
+        drop(storage);
+
+        std::fs::remove_file(&current).unwrap();
+        let mut storage = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        assert_eq!(storage.get(&player_key("someone")).unwrap(), Some(b"stored".to_vec()));
+        storage.close().unwrap();
+        drop(storage);
+
+        let files = || {
+            let mut names: Vec<_> = std::fs::read_dir(&db).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let named = std::fs::read(&current).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        let before = files();
+        assert!(LevelStorage::open(&world.0, &registry, 4).is_err());
+        assert_eq!(files(), before);
+
+        std::fs::write(&current, named).unwrap();
+        let mut storage = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        assert_eq!(storage.get(&player_key("someone")).unwrap(), Some(b"stored".to_vec()));
     }
 
     #[test]
