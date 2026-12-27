@@ -14,8 +14,7 @@ use chorus_network::transport::{DisconnectRequest, SendBatchRequest, SessionId};
 use chorus_network::{NetworkPlugin, NetworkState, NetworkSystems, RawPacketReceived, motd};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::str::FromStr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tracing::{error, info};
 
@@ -204,32 +203,47 @@ fn nether_id(id: &SessionId) -> Option<NetherSessionId> {
     })
 }
 
-#[tracing::instrument(name = "network", skip_all)]
-fn bind(server: Res<ServerConfig>, network: Res<NetworkConfig>, level: Res<LevelConfig>, nethernet: Res<NetherNetConfig>, mut commands: Commands) {
-    let ip = IpAddr::V4(Ipv4Addr::from_str(network.ip.as_str()).unwrap_or_else(|err| {
-        error!("{}: {}", err, network.ip);
+fn bind_address(network: &NetworkConfig) -> Result<SocketAddr, String> {
+    let ip = &network.ip;
+    match ip.parse() {
+        Ok(IpAddr::V4(address)) => Ok(SocketAddr::from((address, network.port))),
+        Ok(IpAddr::V6(_)) => Err(format!("network.ip is \"{ip}\", but only IPv4 addresses are supported")),
+        Err(_) => Err(format!("network.ip is \"{ip}\", which is not an IP address")),
+    }
+}
 
-        Ipv4Addr::UNSPECIFIED
-    }));
-    let bind_addr = SocketAddr::new(ip, network.port);
+#[tracing::instrument(name = "network", skip_all)]
+fn bind(server: Res<ServerConfig>, network: Res<NetworkConfig>, level: Res<LevelConfig>, nethernet: Res<NetherNetConfig>, mut commands: Commands, mut exits: MessageWriter<AppExit>) {
+    if let Err(error) = bind_address(&network).and_then(|address| listen(address, &server, &level, &nethernet, &mut commands)) {
+        error!("cannot start the server: {error}");
+        exits.write(AppExit::error());
+    }
+}
+
+fn listen(bind_addr: SocketAddr, server: &ServerConfig, level: &LevelConfig, nethernet: &NetherNetConfig, commands: &mut Commands) -> Result<(), String> {
     let network_id = rand::random::<u64>();
 
-    let mut data = ServerData::from(&motd(&server, network_id, bind_addr.port()));
+    let mut data = ServerData::from(&motd(server, network_id, bind_addr.port()));
     data.level_name = level.name.clone();
 
     let signaler = nethernet.signaler;
     if signaler.lan() {
-        let lan_addr = SocketAddr::new(ip, LAN_DISCOVERY_PORT);
-        let mut lan = NetherServer::new(network_id, lan_addr, |_| {}).expect("failed to bind nethernet lan signaler");
+        let lan_addr = SocketAddr::new(bind_addr.ip(), LAN_DISCOVERY_PORT);
+        let mut lan = NetherServer::new(network_id, lan_addr, |_| {}).map_err(|error| format!("cannot listen on {lan_addr} (UDP): {error}"))?;
         lan.set_server_data(data.clone());
         info!("listening for nethernet lan connections on {lan_addr}");
         commands.insert_resource(lan);
     }
     if signaler.http() {
-        let mut http = NetherHttpServer::bind_with(bind_addr, nethernet.media(bind_addr), |_| {}).expect("failed to bind nethernet http signaler");
+        let media = nethernet.media(bind_addr);
+        let ports = media
+            .media_addr
+            .filter(|media| *media != bind_addr)
+            .map_or("TCP and UDP".to_owned(), |media| format!("TCP, and UDP on {media}"));
+        let mut http = NetherHttpServer::bind_with(bind_addr, media, |_| {}).map_err(|error| format!("cannot listen on {bind_addr} ({ports}): {error}"))?;
         http.set_server_data(data.clone());
-        let store = IdentityStore::load_or_generate(IDENTITY_PATH).expect("failed to prepare nethernet identity");
-        http.set_identity(store.identity().expect("nethernet identity was just validated"));
+        let store = IdentityStore::load_or_generate(IDENTITY_PATH).map_err(|error| format!("cannot prepare {IDENTITY_PATH}: {error}"))?;
+        http.set_identity(store.identity().map_err(|error| format!("cannot use {IDENTITY_PATH}: {error}"))?);
         commands.insert_resource(NetherIdentity(store));
         info!("listening for nethernet http signaling on {bind_addr}");
         if let Ok(media_addr) = http.media_addr() {
@@ -241,6 +255,7 @@ fn bind(server: Res<ServerConfig>, network: Res<NetworkConfig>, level: Res<Level
         commands.insert_resource(http);
     }
     commands.insert_resource(Listing(data));
+    Ok(())
 }
 
 fn update_listing(sessions: Query<&Session>, mut listing: ResMut<Listing>, mut servers: Servers) {
@@ -380,6 +395,7 @@ fn renew_identity(identity: Option<ResMut<NetherIdentity>>, http: Option<ResMut<
 mod tests {
     use super::*;
     use chorus_core::config::Config;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn the_signaler_defaults_to_http_and_is_read_from_the_plugin_section() {
@@ -438,6 +454,37 @@ signaler = \"both\"",
             "signaler = \"both\"
 "
         );
+    }
+
+    fn exit_of_a_start_on(ip: &str, port: u16) -> Vec<AppExit> {
+        let mut app = App::new();
+        app.insert_resource(NetworkConfig {
+            ip: ip.to_owned(),
+            port,
+            ..NetworkConfig::default()
+        })
+        .init_resource::<ServerConfig>()
+        .init_resource::<LevelConfig>()
+        .init_resource::<NetherNetConfig>()
+        .add_systems(Startup, bind);
+        app.update();
+        assert!(!app.world().contains_resource::<NetherHttpServer>());
+        app.world_mut().resource_mut::<Messages<AppExit>>().drain().collect()
+    }
+
+    #[test]
+    fn a_server_whose_port_is_taken_exits_with_an_error() {
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert_eq!(exit_of_a_start_on("127.0.0.1", tcp.local_addr().unwrap().port()), [AppExit::error()]);
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert_eq!(exit_of_a_start_on("127.0.0.1", udp.local_addr().unwrap().port()), [AppExit::error()]);
+    }
+
+    #[test]
+    fn a_server_whose_address_cannot_be_used_exits_with_an_error() {
+        for ip in ["0.0.0.0.1", "localhost", "", "::1", "192.0.2.1"] {
+            assert_eq!(exit_of_a_start_on(ip, 0), [AppExit::error()], "{ip}");
+        }
     }
 
     use chorus_network::session::Batch;
