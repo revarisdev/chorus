@@ -1,6 +1,7 @@
 pub mod blob_cache;
 pub mod loader;
 pub mod net;
+pub mod pacing;
 
 use crate::block_edit::{BlockBreakAborted, BlockBreaking};
 use crate::core::config::LevelConfig;

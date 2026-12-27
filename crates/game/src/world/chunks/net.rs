@@ -5,13 +5,14 @@ use crate::level::DimensionId;
 use crate::level::generator::dimension::Dimension;
 use crate::level::heightmap::{self, Heights, SubChunkHeights};
 use crate::level::{DimensionAccess, Dimensions};
-use crate::network::session::{NetworkLoad, Session};
+use crate::network::session::{NetworkLoad, Session, SessionLatency};
 use crate::player::chunk_view::ChunkView;
 use crate::player::movement::AuthoritativeMovement;
 use crate::player::{PLAYER_EYE_HEIGHT, PendingTeleport};
 use crate::protocol::{BedrockProtocol, PacketReceived};
 use crate::server::ServerState;
 use crate::world::chunks::blob_cache::{ClientBlobCache, blob_id};
+use crate::world::chunks::pacing::Pacing;
 use crate::world::chunks::{ChunkPayload, ChunkPipeline, ChunkSendTask, DimensionSwitched, SCAN_WINDOW, SharedPayload, ViewChanged};
 use bedrock::protocol::v662::packets::NetworkChunkPublisherUpdatePacket;
 use bedrock::protocol::v662::types::ActorRuntimeID;
@@ -42,6 +43,7 @@ use glam::Vec3;
 use std::any::Any;
 use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tracing::debug;
 
 const NO_BORDER_BLOCKS: u8 = 0;
@@ -192,6 +194,7 @@ pub struct ChunkDelivery {
     tick: i64,
     sent_this_tick: usize,
     sub_chunk_requests: Vec<SubChunkRequest>,
+    pub(super) pacing: Pacing,
 }
 
 impl ChunkDelivery {
@@ -203,10 +206,10 @@ impl ChunkDelivery {
         budget.saturating_sub(self.sent_this_tick)
     }
 
-    fn takes_a_share(&self, tick: i64, view: &ChunkView, dimension: Option<&Dimension>) -> bool {
+    fn takes_a_share(&self, tick: i64, now: Instant, view: &ChunkView, dimension: Option<&Dimension>) -> bool {
         let served = self.tick == tick && self.sent_this_tick > 0;
         let ready = |dimension: &Dimension| view.pending.iter().take(SCAN_WINDOW).any(|&(x, z)| dimension.get_chunk(x, z).is_some());
-        served || !self.sub_chunk_requests.is_empty() || dimension.is_some_and(ready)
+        served || (self.pacing.allowance(now) > 0 && (!self.sub_chunk_requests.is_empty() || dimension.is_some_and(ready)))
     }
 }
 
@@ -370,21 +373,35 @@ pub fn transmit_pending_chunks(
     level: Dimensions,
     block_entities: ClientBlockEntities,
     mut pipeline: ResMut<ChunkPipeline>,
-    mut players: Query<(&mut Session, &Transform, &mut ChunkView, Option<&mut ClientBlobCache>, &mut ChunkDelivery, &ClientWorldState)>,
+    mut players: Query<(
+        &mut Session,
+        &Transform,
+        &mut ChunkView,
+        Option<&mut ClientBlobCache>,
+        &mut ChunkDelivery,
+        &ClientWorldState,
+        Option<&SessionLatency>,
+    )>,
 ) -> Wake {
     pipeline.collect();
     let config = &network.chunks;
+    let now = Instant::now();
     let sharing = players
         .iter()
-        .filter(|(_, _, view, _, delivery, _)| delivery.takes_a_share(server.tick(), view, level.dimension(view.dimension)))
+        .filter(|(_, _, view, _, delivery, ..)| delivery.takes_a_share(server.tick(), now, view, level.dimension(view.dimension)))
         .count();
 
-    for (mut session, transform, mut view, cache, mut delivery, state) in players.iter_mut() {
+    for (mut session, transform, mut view, cache, mut delivery, state, latency) in players.iter_mut() {
         let Some(dimension) = level.dimension(view.dimension) else {
             continue;
         };
         let mut cache = cache.filter(|_| config.cache);
-        let budget = delivery.left_this_tick(server.tick(), chunk_budget(session.network_load(), sharing));
+        if let Some(round_trip) = latency.and_then(|latency| latency.round_trip) {
+            delivery.pacing.observe_round_trip(round_trip);
+        }
+        let budget = delivery
+            .left_this_tick(server.tick(), chunk_budget(session.network_load(), sharing))
+            .min(delivery.pacing.allowance(now));
 
         order_sub_chunk_requests(&mut delivery.sub_chunk_requests, &view, chunk_column(transform.position));
         let dimension_entity = level.entity(view.dimension);
@@ -411,6 +428,9 @@ pub fn transmit_pending_chunks(
         if !sent.is_empty() {
             view.commit_sent(&sent);
             send_publisher_update(&mut session, transform.position, view.radius, sent.iter());
+        }
+        if let Some(marker) = delivery.pacing.record(released + sent.len(), now) {
+            session.send(BedrockProtocol::NetworkStackLatencyPacket(marker.into()));
         }
     }
 
@@ -605,6 +625,8 @@ mod tests {
     use super::*;
     use crate::level::{DefaultLevel, InLevel, Level};
     use crate::network::session::state::SessionState;
+    use bedrock::protocol::v662::packets::NetworkStackLatencyPacket;
+    use bevy_ecs::message::Messages;
 
     fn small_chunk() -> Arc<Chunk> {
         Arc::new(Chunk::new(0, 0, -4, 24, 0, 1))
@@ -746,7 +768,7 @@ mod tests {
         assert_eq!(chunk_budget(NetworkLoad::High, 100), 0);
     }
 
-    fn chunks_sent_in_one_tick(pending: &[&[(i32, i32)]], loaded: &[(i32, i32)]) -> Vec<usize> {
+    fn chunk_app(pending: &[&[(i32, i32)]], loaded: &[(i32, i32)], answers: bool) -> (bevy_app::App, Vec<Entity>) {
         use bevy_ecs::system::RunSystemOnce;
         bevy_tasks::AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
         let (mut app, _) = joining_app();
@@ -767,19 +789,30 @@ mod tests {
                     pending: pending.iter().copied().collect(),
                     ..ChunkView::default()
                 };
-                world.spawn((session(), Transform::at(Vec3::ZERO), view, ChunkDelivery::default(), ClientWorldState::default())).id()
+                let mut delivery = ChunkDelivery::default();
+                if !answers {
+                    delivery.pacing.record(1, Instant::now() - std::time::Duration::from_secs(60));
+                }
+                world.spawn((session(), Transform::at(Vec3::ZERO), view, delivery, ClientWorldState::default())).id()
             })
             .collect();
         loop {
             let building = world.resource::<ChunkPipeline>().is_building();
-            world.run_system_once_with(transmit_pending_chunks, Budget::until(std::time::Instant::now())).unwrap();
+            world.run_system_once_with(transmit_pending_chunks, Budget::until(Instant::now())).unwrap();
             let pipeline = world.resource::<ChunkPipeline>();
             if !building && pipeline.has_ready() && !pipeline.is_building() {
                 break;
             }
             std::thread::yield_now();
         }
-        world.run_system_once_with(transmit_pending_chunks, Budget::until(std::time::Instant::now())).unwrap();
+        (app, players)
+    }
+
+    fn chunks_sent_in_one_tick(pending: &[&[(i32, i32)]], loaded: &[(i32, i32)]) -> Vec<usize> {
+        use bevy_ecs::system::RunSystemOnce;
+        let (mut app, players) = chunk_app(pending, loaded, false);
+        let world = app.world_mut();
+        world.run_system_once_with(transmit_pending_chunks, Budget::until(Instant::now())).unwrap();
         players.iter().map(|&player| world.get::<ChunkView>(player).unwrap().sent.len()).collect()
     }
 
@@ -792,6 +825,45 @@ mod tests {
         assert_eq!(chunks_sent_in_one_tick(&pending, &row)[9], 40, "nine players already have their chunks");
         assert_eq!(chunks_sent_in_one_tick(&[&row, &far], &row), [40, 0], "the second player's chunks are not generated yet");
         assert_eq!(chunks_sent_in_one_tick(&[&row, &row], &row), [20, 20]);
+    }
+
+    #[test]
+    fn chunks_wait_until_the_client_has_answered_for_the_earlier_ones() {
+        use bevy_ecs::system::RunSystemOnce;
+        let row: Vec<(i32, i32)> = (0..200).map(|x| (x, 0)).collect();
+        let (mut app, player) = chunk_app(&[&row], &row, true);
+        let world = app.world_mut();
+        world.init_resource::<Messages<PacketReceived<NetworkStackLatencyPacket>>>();
+        let serve = |world: &mut World| {
+            for _ in 0..10 {
+                world.resource_mut::<ServerState>().advance_tick();
+                world.run_system_once_with(transmit_pending_chunks, Budget::until(Instant::now())).unwrap();
+                while world.resource::<ChunkPipeline>().is_building() {
+                    std::thread::yield_now();
+                }
+            }
+            world.get::<ChunkView>(player[0]).unwrap().sent.len()
+        };
+        let unanswered = serve(world);
+        assert_eq!(unanswered, 32, "chunks on their way");
+
+        let session = world.get::<Session>(player[0]).unwrap();
+        let marker = session.queued().iter().rev().find_map(|packet| match packet {
+            BedrockProtocol::NetworkStackLatencyPacket(marker) => Some(marker.creation_time),
+            _ => None,
+        });
+        let packet = NetworkStackLatencyPacket {
+            creation_time: marker.expect("a marker after the chunks") * 1_000_000,
+            is_from_server: false,
+        };
+        world.write_message(PacketReceived {
+            entity: player[0],
+            sequence: 1,
+            packet,
+        });
+        world.run_system_once(crate::world::chunks::pacing::handle_marker_answers).unwrap();
+        let answered = serve(world);
+        assert!(answered > 100, "{answered} after {unanswered}");
     }
 
     #[test]
