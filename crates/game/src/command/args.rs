@@ -361,6 +361,11 @@ fn parse_overload(parameters: &[CommandParameter], tokens: &[Token], registry: &
                 if !text.eq_ignore_ascii_case(word) {
                     return Err(fail(format!("expected \"{word}\" but got \"{text}\"")));
                 }
+                let is_argument = |other: &CommandParameter| other.name == parameter.name && !matches!(other.kind, ParameterKind::Literal(_));
+                if parameters.iter().any(is_argument) {
+                    index += 1;
+                    continue;
+                }
                 ArgValue::Text(word.to_string())
             }
             ParameterKind::Enum(values) => match values.find(text) {
@@ -568,6 +573,19 @@ mod tests {
         assert_eq!(args.overload(), 3);
         assert_eq!(args.string("name"), Some("some one"));
         assert_eq!(args.string("message"), Some("hello   there world"));
+    }
+
+    #[test]
+    fn an_argument_named_like_a_literal_holds_what_was_typed() {
+        const GROUPS: &[CommandOverload] = crate::overloads![[
+            CommandParameter::literal("group"),
+            CommandParameter::literal("add"),
+            CommandParameter::new("group", ArgumentType::String).optional()
+        ]];
+        let run = |line: &str| parse("test", GROUPS, line, &CommandRegistry::new(), PermissionLevel::Member).unwrap();
+        assert_eq!(run("group add vip").string("group"), Some("vip"));
+        assert_eq!(run("group add").string("group"), None);
+        assert!(run("group add").has("add"));
     }
 
     #[test]
