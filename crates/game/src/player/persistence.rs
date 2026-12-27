@@ -11,7 +11,6 @@ use crate::network::handler::play::PlayerConnectionChanged;
 use crate::network::handler::setup::on_enter_setup;
 use crate::network::session::state::{SessionState, SessionStateChanged};
 use crate::player::PLAYER_EYE_HEIGHT;
-use crate::player::Player;
 use crate::player::effect::Effects;
 use crate::player::enchant_seed::{ENCHANT_SEED_KEY, EnchantSeed};
 use crate::player::experience::Experience;
@@ -20,6 +19,7 @@ use crate::player::health::{Dead, Health};
 use crate::player::hunger::Hunger;
 use crate::player::identity::PlayerIdentity;
 use crate::player::spawn::{SpawnPoint, respawn_target};
+use crate::player::{Player, PlayerCommandsExt};
 use crate::registry::block_registry::BlockRegistry;
 use crate::registry::item_registry::ItemRegistry;
 use crate::save::LevelSaving;
@@ -118,6 +118,8 @@ pub struct JoinState {
     pub experience: Experience,
     pub data: JoinData,
 }
+
+const UNREADABLE_DATA_MESSAGE: &str = "Your player data could not be read, please try again later.";
 
 #[derive(Component)]
 pub struct PlayerPrefetch(Receiver<PlayerRead>);
@@ -468,6 +470,11 @@ fn restore_joining_players(
             }
             (Some(_), Some(prefetch)) => match prefetch.poll() {
                 None => return true,
+                Some(Err(err)) => {
+                    error!("turning {} away, their data could not be read: {err}", identity.name());
+                    commands.entity(entity).kick(UNREADABLE_DATA_MESSAGE);
+                    return false;
+                }
                 read => read,
             },
         };
@@ -656,6 +663,37 @@ mod tests {
         }
         drop(world);
         drop(storage);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_player_whose_data_cannot_be_read_is_turned_away() {
+        let directory = std::env::temp_dir().join(format!("chorus_player_unreadable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut world = World::new();
+        world.run_system_once(ItemRegistry::init).unwrap();
+        world.run_system_once(BlockRegistry::init).unwrap();
+        world.init_resource::<bevy_ecs::message::Messages<SessionStateChanged>>();
+        let (level, state) = Level::open(&directory, "test", 0, world.resource::<BlockRegistry>(), 1);
+        let level = world.spawn((level, state)).id();
+        world.insert_resource(DefaultLevel(level));
+        let restore = world.register_system(restore_joining_players);
+
+        let (reply, read) = unbounded();
+        reply.send(Err(StorageError::Database("bad entry in block".to_owned()))).unwrap();
+        let player = crate::world::test_levels::play_session(&mut world, DimensionId(0));
+        world.entity_mut(player).insert((PlayerIdentity::new("Steve".into(), String::new(), None), PlayerPrefetch(read)));
+        world.write_message(SessionStateChanged {
+            entity: player,
+            from: SessionState::Resource,
+            to: SessionState::Setup,
+        });
+        world.run_system(restore).unwrap();
+
+        assert!(world.get::<crate::network::session::Session>(player).unwrap().is_closed());
+        assert!(world.get::<JoinState>(player).is_none());
+        assert!(world.get::<PlayerPrefetch>(player).is_some(), "setup waits instead of starting with an empty inventory");
+        drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
 
