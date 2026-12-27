@@ -122,9 +122,10 @@ impl Level {
     #[tracing::instrument(name = "level", skip_all)]
     pub fn try_open(path: impl AsRef<Path>, name: impl Into<String>, seed: i64, registry: &BlockRegistry, compression_level: u8) -> StorageResult<(Self, WorldState)> {
         let mut storage = LevelStorage::open(path, registry, compression_level)?;
+        let stored = storage.read_level_data()?;
         let mut level = Self::in_memory(name, seed);
         level.compression_level = compression_level;
-        let state = level.load_from(&mut storage);
+        let state = level.load_from(&storage, stored);
         level.opened = Some(storage);
         level.light_table = Some(Arc::new(LightTable::from_registry(registry)));
         Ok((level, state))
@@ -163,18 +164,20 @@ impl Level {
             ..Self::in_memory(name, self.seed)
         };
         let state = match storage {
-            Some(storage) => level.load_from(storage),
+            Some(storage) => {
+                let stored = storage.read_level_data().unwrap_or_else(|err| {
+                    warn!("failed to read the level data of \"{}\", starting it over: {err}", level.name);
+                    None
+                });
+                level.load_from(storage, stored)
+            }
             None => WorldState::default(),
         };
         (level, state)
     }
 
-    fn load_from(&mut self, storage: &mut LevelStorage) -> WorldState {
+    fn load_from(&mut self, storage: &LevelStorage, stored: Option<LevelData>) -> WorldState {
         let mut state = WorldState::default();
-        let stored = storage.read_level_data().unwrap_or_else(|err| {
-            warn!("failed to read the level data of \"{}\", starting it over: {err}", self.name);
-            None
-        });
         if let Some(data) = stored {
             if data.seed != self.seed {
                 warn!("\"{}\" was created with seed {}, ignoring seed {}", self.name, data.seed, self.seed);

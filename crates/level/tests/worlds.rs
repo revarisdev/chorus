@@ -83,5 +83,8 @@ fn a_level_that_cannot_be_opened_is_an_error_or_stays_in_memory() {
     assert!(Level::open(&path, "second", 0, &registry, 1).0.storage().is_none());
     drop(first);
     assert!(Level::try_open(&path, "third", 0, &registry, 1).is_ok());
+
+    std::fs::write(path.join("level.dat"), b"damaged").unwrap();
+    assert!(Level::try_open(&path, "fourth", 0, &registry, 1).is_err(), "another seed would not fit the saved chunks");
     let _ = std::fs::remove_dir_all(path);
 }
