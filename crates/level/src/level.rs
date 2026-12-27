@@ -108,22 +108,26 @@ fn save_level_on_despawn(world: DeferredWorld, context: HookContext) {
 }
 
 impl Level {
+    /// Opens the level at `path`, or logs the error and continues with an in-memory level that is never saved. See [`Level::try_open`].
     #[tracing::instrument(name = "level", skip_all)]
     pub fn open(path: impl AsRef<Path>, name: impl Into<String>, seed: i64, registry: &BlockRegistry, compression_level: u8) -> (Self, WorldState) {
         let (path, name) = (path.as_ref(), name.into());
-        let mut storage = match LevelStorage::open(path, registry, compression_level) {
-            Ok(storage) => storage,
-            Err(err) => {
-                error!("failed to open level \"{name}\" at {}, it will not be saved: {err}", path.display());
-                return (Self::in_memory(name, seed), WorldState::default());
-            }
-        };
+        Self::try_open(path, name.clone(), seed, registry, compression_level).unwrap_or_else(|err| {
+            error!("failed to open level \"{name}\" at {}, it will not be saved: {err}", path.display());
+            (Self::in_memory(name, seed), WorldState::default())
+        })
+    }
+
+    /// Opens the level at `path`, creating it if there is none.
+    #[tracing::instrument(name = "level", skip_all)]
+    pub fn try_open(path: impl AsRef<Path>, name: impl Into<String>, seed: i64, registry: &BlockRegistry, compression_level: u8) -> StorageResult<(Self, WorldState)> {
+        let mut storage = LevelStorage::open(path, registry, compression_level)?;
         let mut level = Self::in_memory(name, seed);
         level.compression_level = compression_level;
         let state = level.load_from(&mut storage);
         level.opened = Some(storage);
         level.light_table = Some(Arc::new(LightTable::from_registry(registry)));
-        (level, state)
+        Ok((level, state))
     }
 
     pub fn in_memory(name: impl Into<String>, seed: i64) -> Self {

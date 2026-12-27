@@ -1,5 +1,6 @@
 use bevy_ecs::prelude::World;
 use bevy_ecs::related;
+use chorus_block::block_registry::BlockRegistry;
 use chorus_level::dimension_type::DimensionType;
 use chorus_level::generator::stock::void::VoidGenerator;
 use chorus_level::level::Level;
@@ -69,4 +70,18 @@ fn a_dimension_takes_the_settings_of_the_level_it_joins() {
     ecs.spawn((instance, related!(LevelDimensions[world(DimensionId(1000))])));
     let mut world = levels::dimension_mut(&mut ecs, DimensionId(1000)).unwrap();
     assert_eq!(world.unload_chunks(|_, _| false, &mut Default::default()), 0);
+}
+
+#[test]
+fn a_level_that_cannot_be_opened_is_an_error_or_stays_in_memory() {
+    let path = std::env::temp_dir().join(format!("chorus_level_locked_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    let registry = BlockRegistry::new();
+    let (first, _) = Level::try_open(&path, "first", 0, &registry, 1).expect("a new level is created");
+    assert!(first.storage().is_some());
+    assert!(Level::try_open(&path, "second", 0, &registry, 1).is_err(), "the first level holds the lock");
+    assert!(Level::open(&path, "second", 0, &registry, 1).0.storage().is_none());
+    drop(first);
+    assert!(Level::try_open(&path, "third", 0, &registry, 1).is_ok());
+    let _ = std::fs::remove_dir_all(path);
 }
