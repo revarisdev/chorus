@@ -449,6 +449,10 @@ impl Dimension {
         !self.available.is_empty()
     }
 
+    pub fn available(&self) -> &[(i32, i32)] {
+        &self.available
+    }
+
     pub fn has_unloaded(&self) -> bool {
         !self.unloaded.is_empty()
     }
