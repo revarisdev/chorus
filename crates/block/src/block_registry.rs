@@ -7,6 +7,7 @@ use crate::component::block_components::BlockComponents;
 use crate::component::light_dampening_component::{DEFAULT_LIGHT_DAMPENING, LightDampeningComponent};
 use crate::component::light_emission_component::{DEFAULT_LIGHT_EMISSION, LightEmissionComponent};
 use crate::component::placed_by_item_component::PlacedByItemComponent;
+use crate::hash::HashUtils;
 use crate::state::block_state::{BlockState, BlockStateDefinition};
 use atomicow::CowArc;
 use bevy_ecs::prelude::Resource;
@@ -50,7 +51,7 @@ impl BlockRegistry {
             components: FxHashMap::default(),
             item_blocks: FxHashMap::default(),
             client_definitions: Vec::new(),
-            air: 0,
+            air: HashUtils::hash_block_permutation(crate::block_id::AIR, &HashMap::new()),
         }
     }
 

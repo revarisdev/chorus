@@ -170,3 +170,8 @@ fn components_attach_to_every_permutation_after_registration() {
     registry.insert_component(block_id::SUSPICIOUS_GRAVEL, Dusty(2));
     assert_eq!(registry.component::<Dusty>(brushed), Some(&Dusty(2)));
 }
+
+#[test]
+fn air_has_its_network_id_before_any_block_is_registered() {
+    assert_eq!(BlockRegistry::new().air(), registry().get_block_id(block_id::AIR).unwrap());
+}
