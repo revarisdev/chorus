@@ -438,7 +438,7 @@ pub fn read() -> Vec<Input> {
             if !prompt.running {
                 return inputs;
             }
-            while event::poll(Duration::ZERO).unwrap_or(false) {
+            while !super::platform::terminal_closed() && event::poll(Duration::ZERO).unwrap_or(false) {
                 match event::read() {
                     Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => inputs.extend(prompt.handle(key, out)),
                     Ok(Event::Paste(text)) => {

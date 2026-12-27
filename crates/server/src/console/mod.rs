@@ -27,6 +27,7 @@ use windows as platform;
 pub use platform::read_available;
 
 static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+static HUNG_UP: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
 
 pub use crate::logger::{ConsoleLog as ConsoleOutput, capture_layer};
 
@@ -43,10 +44,16 @@ pub fn install_interrupt_handler() -> bool {
     [SIGINT, SIGTERM]
         .into_iter()
         .all(|signal| flag::register_conditional_shutdown(signal, 130, INTERRUPTED.clone()).is_ok() && flag::register(signal, INTERRUPTED.clone()).is_ok())
+        && platform::register_hangup(HUNG_UP.clone())
 }
 
 pub fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::SeqCst)
+    INTERRUPTED.load(Ordering::SeqCst) || hung_up()
+}
+
+/// Whether the terminal the server runs in was closed. Stops the server like an interrupt, but never cuts its save short.
+pub fn hung_up() -> bool {
+    HUNG_UP.load(Ordering::SeqCst)
 }
 
 pub fn shutdown() {
@@ -132,4 +139,28 @@ pub fn strip_formatting(message: &str) -> String {
         }
     }
     stripped
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn raise_hangup() {
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+    }
+
+    #[test]
+    fn a_hangup_interrupts_the_server_without_ending_the_process_unless_it_was_ignored() {
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        assert!(install_interrupt_handler());
+        raise_hangup();
+        assert!(!interrupted());
+
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+        assert!(install_interrupt_handler());
+        raise_hangup();
+        raise_hangup();
+        assert!(hung_up() && interrupted());
+        assert!(!INTERRUPTED.load(Ordering::SeqCst));
+    }
 }

@@ -30,3 +30,11 @@ fn read_file(handle: HANDLE, buffer: &mut [u8]) -> Option<usize> {
     let ok = unsafe { ReadFile(handle, buffer.as_mut_ptr(), buffer.len() as u32, &mut read, std::ptr::null_mut()) };
     if ok == 0 || read == 0 { None } else { Some(read as usize) }
 }
+
+pub fn register_hangup(_: std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+    true
+}
+
+pub fn terminal_closed() -> bool {
+    false
+}
