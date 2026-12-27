@@ -53,10 +53,12 @@ impl StoredActor {
 }
 
 /// The actors stored in a chunk. The dormant ones have no entity, so what is stored of them stays untouched.
+/// A list that couldn't be read is not written over while its chunk stays loaded.
 #[derive(Clone, Default)]
 struct StoredList {
     live: Vec<i64>,
     dormant: Vec<i64>,
+    unreadable: bool,
 }
 
 impl StoredList {
@@ -253,17 +255,21 @@ fn spawn_loaded_actors(world: &mut World) {
         let stored = match loaded {
             Ok(stored) => stored,
             Err(err) => {
-                error!("failed to load the actors of chunk ({x}, {z}) in {}: {err}", dimension.name());
+                error!("failed to load the actors of chunk ({x}, {z}) in {}, leaving them as they are stored: {err}", dimension.name());
+                world.resource_mut::<StoredActorChunks>().0.entry(chunk).or_insert(StoredList {
+                    unreadable: true,
+                    ..StoredList::default()
+                });
                 continue;
             }
         };
         // A chunk can be listed before its actors are loaded. That list is newer than what was read if there was a save in between.
-        let known = world.resource::<StoredActorChunks>().0.get(&chunk).cloned();
+        let known = world.resource::<StoredActorChunks>().0.get(&chunk).filter(|list| !list.unreadable).cloned();
         let still_loaded = is_loaded(world, &chunk);
         if !still_loaded || world.resource::<DeferredActorSaves>().is_despawning(&chunk) {
             let list = StoredList {
-                live: Vec::new(),
                 dormant: stored.ids.into_iter().chain(stored.unreadable).collect(),
+                ..StoredList::default()
             };
             if known.is_none() {
                 world.resource_mut::<StoredActorChunks>().0.insert(chunk, list);
@@ -278,8 +284,8 @@ fn spawn_loaded_actors(world: &mut World) {
         let listed = |id: &i64| known.as_ref().is_none_or(|known| known.ids().any(|listed| listed == *id));
         let gone = |id: &i64| known.as_ref().is_some_and(|known| known.live.contains(id));
         let mut list = StoredList {
-            live: Vec::new(),
             dormant: stored.unreadable.into_iter().filter(|id| listed(id)).collect(),
+            ..StoredList::default()
         };
         for (id, nbt) in stored.ids.into_iter().zip(stored.entities).filter(|(id, _)| listed(id)) {
             if !live.contains(&id) && !gone(&id) {
@@ -371,6 +377,7 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
     }
 
     let lists = &world.resource::<StoredActorChunks>().0;
+    let unreadable: HashSet<ActorChunk> = lists.iter().filter(|(_, list)| list.unreadable).map(|(chunk, _)| *chunk).collect();
     let listed: HashSet<i64> = lists.iter().filter(|(chunk, _)| selected(chunk)).flat_map(|(_, list)| &list.live).copied().collect();
     let actors: Vec<SavedActor> = scan
         .iter(world)
@@ -382,7 +389,7 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
         .collect();
 
     let mut batch = ActorBatch::default();
-    // None keeps an actor on the list it is on, for when the list of its own chunk isn't known yet.
+    // None keeps an actor on the list it is on, for when the list of its own chunk isn't known.
     let mut homes: HashMap<i64, Option<ActorChunk>> = HashMap::new();
     for &(entity, kind, id, chunk) in &actors {
         if world.get::<Dead>(entity).is_some() || DimensionType::from_id(chunk.0.0).is_none() {
@@ -394,7 +401,7 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
             actor.complete(&mut nbt);
         }
         let written = batch.put(id, &nbt).inspect_err(|err| error!("failed to save a {kind}: {err}")).is_ok();
-        homes.insert(id, (written && !unread.contains(&chunk)).then_some(chunk));
+        homes.insert(id, (written && !unread.contains(&chunk) && !unreadable.contains(&chunk)).then_some(chunk));
     }
 
     // Not taken earlier, so a panic in a kind's save function leaves the lists in place.
@@ -414,11 +421,11 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
             changed.insert(*chunk);
         }
     }
-    for (id, home) in homes {
+    for (id, home) in &homes {
         if let Some(chunk) = home {
-            let list = stored.entry(chunk).or_default();
-            if !list.live.contains(&id) {
-                list.live.push(id);
+            let list = stored.entry(*chunk).or_default();
+            if !list.live.contains(id) {
+                list.live.push(*id);
             }
         }
     }
@@ -430,22 +437,21 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
     storage.save_actors(batch);
 
     if despawn {
-        let mut staying = HashSet::new();
-        for (entity, _, id, chunk) in actors {
-            if selected(&chunk) {
-                world.entity_mut(entity).insert(Despawn);
-            } else {
-                staying.insert(id);
+        let mut gone = HashSet::new();
+        for (entity, _, id, _) in actors.into_iter().filter(|(.., chunk)| selected(chunk)) {
+            world.entity_mut(entity).insert(Despawn);
+            if homes.contains_key(&id) {
+                gone.insert(id);
             }
         }
-        for (_, list) in stored.iter_mut().filter(|(chunk, _)| selected(chunk)) {
-            list.dormant.extend(list.live.extract_if(.., |id| !staying.contains(id)));
-            if list.live.is_empty() {
+        for (chunk, list) in &mut stored {
+            list.dormant.extend(list.live.extract_if(.., |id| gone.contains(id)));
+            if selected(chunk) && list.live.is_empty() {
                 list.dormant.clear();
             }
         }
     }
-    stored.retain(|chunk, list| !list.is_empty() || !selected(chunk));
+    stored.retain(|chunk, list| !list.is_empty() || !selected(chunk) || (list.unreadable && is_loaded(world, chunk)));
     world.resource_mut::<StoredActorChunks>().0 = stored;
 }
 
@@ -498,6 +504,7 @@ mod tests {
     use bevy_ecs::prelude::With;
     use bevy_ecs::schedule::Schedule;
     use bevy_ecs::system::RunSystemOnce;
+    use chorus_level::storage::StorageError;
     use chorus_vanilla_data::VanillaBlocks;
     use glam::{Vec2, Vec3};
     use std::path::PathBuf;
@@ -941,6 +948,37 @@ mod tests {
         load_actors(&mut world);
 
         assert_eq!(world.query_filtered::<&ActorId, Without<Despawn>>().iter(&world).count(), 0);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn the_actors_of_a_chunk_whose_list_cannot_be_read_stay_stored() {
+        let (mut world, directory) = world_with_level("unreadable_list");
+        load(&mut world, 2, -1);
+        load_actors(&mut world);
+        let guest = pig(&mut world, 8);
+        world.get_mut::<Transform>(guest).unwrap().position.x = 36.5;
+        save_all_actors(&mut world);
+        store(&world, 1, -1, &[(5, stored_tag("test:mob", 5))]);
+        let error = StorageError::Database("too many open files".to_owned());
+        world.resource::<ActorLoads>().sink.send((DimensionType::Overworld, 1, -1, Err(error))).unwrap();
+        world.resource_mut::<ActorLoads>().pending.insert((DimensionId(0), 1, -1));
+        world.run_system_once(load_chunk_actors).unwrap();
+        pig(&mut world, 7);
+        world.get_mut::<Transform>(guest).unwrap().position.x = 20.5;
+
+        save_all_actors(&mut world);
+        unload(&mut world, 1, -1);
+        save_all_actors(&mut world);
+
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (1, 1));
+        load(&mut world, 1, -1);
+        load_actors(&mut world);
+        let ids: Vec<i64> = world.query::<&ActorId>().iter(&world).map(|actor| actor.unique_id).collect();
+        assert_eq!(ids, [5]);
+        save_all_actors(&mut world);
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (1, 1));
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
