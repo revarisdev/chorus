@@ -35,6 +35,8 @@ const TAG_FINALIZED_STATE: u8 = 0x36;
 /// Held the chunk version before 1.16.100.
 const TAG_OLD_VERSION: u8 = 0x76;
 
+const UNREADABLE_CHUNK_PREFIX: &[u8] = b"unreadable_chunk_";
+
 pub(super) fn chunk_keys(dimension: i32, x: i32, z: i32, definition: DimensionDefinition) -> Vec<Vec<u8>> {
     let min = definition.min_sub_chunk_y();
     let mut keys = vec![
@@ -516,6 +518,11 @@ pub(super) fn corrupt_player_key(uuid: &str) -> Vec<u8> {
     format!("player_server_{uuid}.corrupt").into_bytes()
 }
 
+/// Where a record of a chunk that could not be read is kept before the chunk is saved anew.
+pub(super) fn unreadable_chunk_key(key: &[u8]) -> Vec<u8> {
+    [UNREADABLE_CHUNK_PREFIX, key].concat()
+}
+
 fn key(dimension: i32, x: i32, z: i32, tag: u8, index: Option<i8>) -> Vec<u8> {
     let mut key = Vec::with_capacity(14);
     key.extend(x.to_le_bytes());
@@ -792,6 +799,56 @@ mod tests {
         let tag = nbtx::Compound::from_iter([("name".into(), nbtx::Value::String("minecraft:wool".into())), ("val".into(), nbtx::Value::Short(14))]);
         nbtx::to_le_bytes_in(&mut block, &nbtx::Value::Compound(tag)).unwrap();
         assert!(storage.codec.read_block(&mut block.as_slice(), &mut HashMap::new()).is_err(), "the colour would be lost");
+    }
+
+    #[test]
+    fn a_chunk_that_does_not_decode_is_kept_before_it_is_saved_over() {
+        let (_world, mut storage, original) = stored_chunk("undecodable");
+        let (healthy, broken) = (key(0, 7, 8, TAG_SUB_CHUNK, Some(3)), key(0, 7, 8, TAG_SUB_CHUNK, Some(5)));
+        let mut half = storage.get(&broken).unwrap().unwrap();
+        half.truncate(half.len() / 2);
+        storage.put(broken.clone(), half.clone());
+        let block = storage.get(&healthy).unwrap().unwrap();
+
+        let (reply, replies) = crossbeam_channel::unbounded();
+        storage.request_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 7, 8, reply);
+        while replies.is_empty() {
+            storage.drive_requests(Instant::now() + Duration::from_millis(5));
+        }
+        assert!(replies.try_recv().unwrap().2.is_err());
+        storage
+            .save_chunk(DimensionType::Overworld, &Chunk::new(7, 8, -4, 24, original.get_block(0, -64, 0, 1).unwrap(), 1), 0)
+            .unwrap();
+        assert_eq!(storage.get(&healthy).unwrap(), None, "it was saved over");
+        assert_eq!(storage.get(&unreadable_chunk_key(&healthy)).unwrap(), Some(block));
+        assert_eq!(storage.get(&unreadable_chunk_key(&broken)).unwrap(), Some(half));
+        assert_eq!(storage.chunk_positions(DimensionType::Overworld).unwrap(), [(7, 8)]);
+    }
+
+    #[test]
+    fn the_readable_records_of_a_chunk_in_a_damaged_table_are_kept() {
+        let (world, mut storage, _) = stored_chunk("damaged-table");
+        storage.close().unwrap();
+        drop(storage);
+        let mut files = std::fs::read_dir(world.0.join("db")).unwrap().map(|entry| entry.unwrap().path());
+        let table = files.find(|path| path.extension().is_some_and(|extension| extension == "ldb")).unwrap();
+        let mut bytes = std::fs::read(&table).unwrap();
+        bytes[100..164].iter_mut().for_each(|byte| *byte ^= 0xff);
+        std::fs::write(&table, bytes).unwrap();
+
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let (reply, replies) = crossbeam_channel::unbounded();
+        storage.request_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 7, 8, reply);
+        while replies.is_empty() {
+            storage.drive_requests(Instant::now() + Duration::from_millis(5));
+        }
+        assert!(matches!(replies.try_recv().unwrap().2, Err(StorageError::Corrupted(_))));
+        let keys = chunk_keys(0, 7, 8, DimensionType::Overworld.definition());
+        let readable: Vec<_> = keys.into_iter().filter_map(|key| Some((storage.get(&key).ok()??, key))).collect();
+        assert!(!readable.is_empty());
+        for (value, key) in readable {
+            assert_eq!(storage.get(&unreadable_chunk_key(&key)).unwrap(), Some(value));
+        }
     }
 
     #[test]

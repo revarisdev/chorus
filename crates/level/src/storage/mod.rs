@@ -4,7 +4,7 @@ use crate::dimension_type::DimensionType;
 use crate::player_data::PlayerData;
 use crate::tick::PendingTick;
 use bevy_leveldb::compressor::{RawDeflateCompressor, ZlibCompressor};
-use bevy_leveldb::{Drive, Files, LevelDb, MemFiles, Options, Property, WriteBatch};
+use bevy_leveldb::{Drive, ErrorKind, Files, LevelDb, MemFiles, Options, Property, WriteBatch};
 use bevy_tasks::AsyncComputeTaskPool;
 use chorus_block::block_registry::BlockRegistry;
 use crossbeam_channel::{Sender, unbounded};
@@ -25,12 +25,14 @@ mod level_data;
 mod test_support;
 
 pub use codec::ChunkCodec;
-use codec::{actor_key, chunk_keys, corrupt_player_key, digp_key, player_key};
+use codec::{actor_key, corrupt_player_key, digp_key, player_key};
 pub use level_data::{LevelData, UNSET_SPAWN_Y, WorldGenerator};
 
 #[derive(Debug)]
 pub enum StorageError {
     Database(String),
+    /// What is stored is damaged, so reading it again won't help.
+    Corrupted(String),
     Io(std::io::Error),
     Nbt(nbtx::Error),
     Malformed(&'static str),
@@ -39,7 +41,7 @@ pub enum StorageError {
 impl Display for StorageError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database(message) => write!(f, "database error: {message}"),
+            Self::Database(message) | Self::Corrupted(message) => write!(f, "database error: {message}"),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Nbt(error) => write!(f, "nbt error: {error}"),
             Self::Malformed(what) => write!(f, "malformed {what}"),
@@ -63,6 +65,13 @@ impl From<nbtx::Error> for StorageError {
 
 fn database_error(error: impl Display) -> StorageError {
     StorageError::Database(error.to_string())
+}
+
+fn read_error(error: bevy_leveldb::Error) -> StorageError {
+    match error.kind() {
+        ErrorKind::Corruption => StorageError::Corrupted(error.to_string()),
+        _ => database_error(error),
+    }
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
@@ -362,8 +371,7 @@ impl LevelStorage {
     }
 
     pub fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
-        let values = self.driver.get_many(chunk_keys(dimension.id(), x, z, definition))?;
-        self.codec.decode_chunk(definition, x, z, &values)
+        self.driver.load_chunk(dimension, definition, x, z)
     }
 
     pub fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {

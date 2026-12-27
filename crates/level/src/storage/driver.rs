@@ -1,6 +1,7 @@
-use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_actors, digp_key, is_chunk_key, player_key};
+use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_actors, digp_key, is_chunk_key, player_key, unreadable_chunk_key};
 use super::level_data::{LevelData, read_level_data, write_level_data};
-use super::{EntitiesResult, HoldState, LoadResult, PlayerRead, StorageError, StorageResult, StoredActors, WriteFailure, database_error};
+use super::{EntitiesResult, HoldState, LoadResult, PlayerRead, StorageError, StorageResult, StoredActors, WriteFailure, database_error, read_error};
+use crate::chunk::Chunk;
 use crate::dimension_definition::DimensionDefinition;
 use crate::dimension_type::DimensionType;
 use bevy_leveldb::{BatchOp, Drive, JobRunner, Lending, LevelDb, Property, ReadOptions, Ticket, TicketValue, WriteBatch};
@@ -103,16 +104,64 @@ struct EntityLoad {
     reply: Sender<EntitiesResult>,
 }
 
-struct Decode {
-    values: Values,
-    definition: DimensionDefinition,
+struct UnreadableChunk {
+    dimension: DimensionType,
     x: i32,
     z: i32,
-    reply: Sender<LoadResult>,
+    error: String,
+    records: Vec<(Vec<u8>, Vec<u8>)>,
+    lost: usize,
+}
+
+struct Decode {
+    load: Load,
+    values: Values,
+}
+
+impl Decode {
+    fn run(self, codec: &ChunkCodec, unreadable: &Sender<UnreadableChunk>) {
+        let Load {
+            read,
+            dimension,
+            definition,
+            x,
+            z,
+            reply,
+        } = self.load;
+        let result = codec.decode_chunk(definition, x, z, &self.values);
+        if let Err(err) = &result {
+            // Sent before the reply, so it is kept before the chunk can be generated and saved anew.
+            let _ = unreadable.send(UnreadableChunk::new(dimension, x, z, err, read.keys, self.values));
+        }
+        let _ = reply.send((x, z, result));
+    }
+}
+
+impl UnreadableChunk {
+    fn new(dimension: DimensionType, x: i32, z: i32, error: &StorageError, keys: Vec<Vec<u8>>, values: Values) -> Self {
+        Self {
+            dimension,
+            x,
+            z,
+            error: error.to_string(),
+            records: keys.into_iter().zip(values).filter_map(|(key, value)| Some((key, value?))).collect(),
+            lost: 0,
+        }
+    }
+}
+
+/// Reads the records of a damaged chunk one by one, to keep those that are still readable.
+struct Salvage {
+    load: Load,
+    error: StorageError,
+    reads: Vec<Read>,
+    records: Vec<(Vec<u8>, Vec<u8>)>,
+    lost: usize,
 }
 
 struct Load {
     read: Read,
+    dimension: DimensionType,
     definition: DimensionDefinition,
     x: i32,
     z: i32,
@@ -192,7 +241,7 @@ impl Store {
 
     fn take(&mut self, read: &mut Read) -> Option<StorageResult<Values>> {
         let result = self.db.take(&mut read.ticket)?;
-        Some(result.map(|values| self.patch(std::mem::take(&mut read.held), &read.keys, values)).map_err(database_error))
+        Some(result.map(|values| self.patch(std::mem::take(&mut read.held), &read.keys, values)).map_err(read_error))
     }
 }
 
@@ -208,6 +257,9 @@ pub(super) struct Driver {
     requests: Receiver<Request>,
     loads: Vec<Load>,
     decodes: VecDeque<Decode>,
+    salvages: Vec<Salvage>,
+    unreadable: (Sender<UnreadableChunk>, Receiver<UnreadableChunk>),
+    kept: HashSet<(DimensionType, i32, i32)>,
     players: Vec<(Read, Sender<PlayerRead>)>,
     entities: Vec<EntityLoad>,
     backups: Vec<PlayerBackup>,
@@ -295,6 +347,9 @@ impl Driver {
             requests,
             loads: Vec::new(),
             decodes: VecDeque::new(),
+            salvages: Vec::new(),
+            unreadable: crossbeam_channel::unbounded(),
+            kept: HashSet::new(),
             players: Vec::new(),
             entities: Vec::new(),
             backups: Vec::new(),
@@ -568,7 +623,8 @@ impl Driver {
         let reads = (self.loads.iter_mut().map(|load| &mut load.read))
             .chain(self.players.iter_mut().map(|(read, _)| read))
             .chain(self.entities.iter_mut().map(|load| load.stage.read_mut()))
-            .chain(self.backups.iter_mut().map(|backup| &mut backup.read));
+            .chain(self.backups.iter_mut().map(|backup| &mut backup.read))
+            .chain(self.salvages.iter_mut().flat_map(|salvage| &mut salvage.reads));
         for read in reads {
             read.ticket = self.store.request(&read.keys);
         }
@@ -614,6 +670,8 @@ impl Driver {
         !self.requests.is_empty()
             || !self.loads.is_empty()
             || !self.decodes.is_empty()
+            || !self.salvages.is_empty()
+            || !self.unreadable.1.is_empty()
             || !self.players.is_empty()
             || !self.entities.is_empty()
             || !self.backups.is_empty()
@@ -657,8 +715,8 @@ impl Driver {
 
     fn decode(&mut self, deadline: Instant) {
         while Instant::now() < deadline {
-            let Some(Decode { values, definition, x, z, reply }) = self.decodes.pop_front() else { return };
-            let _ = reply.send((x, z, self.codec.decode_chunk(definition, x, z, &values)));
+            let Some(decode) = self.decodes.pop_front() else { return };
+            decode.run(&self.codec, &self.unreadable.0);
         }
     }
 
@@ -685,10 +743,18 @@ impl Driver {
             match request {
                 Request::Load { dimension, definition, x, z, reply } => {
                     let read = self.store.read(chunk_keys(dimension.id(), x, z, definition));
-                    self.loads.push(Load { read, definition, x, z, reply });
+                    self.loads.push(Load {
+                        read,
+                        dimension,
+                        definition,
+                        x,
+                        z,
+                        reply,
+                    });
                 }
                 Request::Write(batch) => {
                     self.queued_writes.fetch_sub(1, Ordering::Relaxed);
+                    self.keep_unreadable_chunks();
                     self.write(batch);
                 }
                 Request::LevelData(data) => self.save_level_data(&data),
@@ -715,38 +781,118 @@ impl Driver {
         }
     }
 
+    fn keep_unreadable_chunks(&mut self) {
+        while let Ok(chunk) = self.unreadable.1.try_recv() {
+            self.keep_unreadable(chunk);
+        }
+    }
+
+    #[tracing::instrument(name = "level", skip_all)]
+    fn keep_unreadable(&mut self, chunk: UnreadableChunk) {
+        let UnreadableChunk {
+            dimension,
+            x,
+            z,
+            error,
+            records,
+            lost,
+        } = chunk;
+        if !self.kept.insert((dimension, x, z)) {
+            return;
+        }
+        let mut batch = WriteBatch::new();
+        for (key, value) in &records {
+            batch.put(unreadable_chunk_key(key), value);
+        }
+        let lost = match lost {
+            0 => String::new(),
+            lost => format!(", {lost} more could not be read"),
+        };
+        error!(
+            "chunk ({x}, {z}) in {} of {} is unreadable: {error}. Its {} stored records are kept in the database under their keys prefixed with \"unreadable_chunk_\"{lost}",
+            dimension.name(),
+            self.path.display(),
+            records.len()
+        );
+        if !batch.is_empty() {
+            self.write(batch);
+        }
+    }
+
+    fn collect_loads(&mut self) {
+        let pool = compute_pool();
+        let mut results = Vec::new();
+        let answered = |load: &mut Load| {
+            let result = self.store.take(&mut load.read);
+            let answered = result.is_some();
+            results.extend(result);
+            answered
+        };
+        let loads: Vec<Load> = self.loads.extract_if(.., answered).collect();
+        for (load, result) in loads.into_iter().zip(results) {
+            match (result, pool) {
+                (Ok(values), Some(pool)) => {
+                    let (codec, unreadable) = (self.codec.clone(), self.unreadable.0.clone());
+                    pool.spawn(async move { Decode { load, values }.run(&codec, &unreadable) }).detach();
+                }
+                (Ok(values), None) => self.decodes.push_back(Decode { load, values }),
+                (Err(error @ StorageError::Corrupted(_)), _) => {
+                    let reads = load.read.keys.iter().map(|key| self.store.read(vec![key.clone()])).collect();
+                    self.salvages.push(Salvage {
+                        load,
+                        error,
+                        reads,
+                        records: Vec::new(),
+                        lost: 0,
+                    });
+                }
+                (Err(err), _) => {
+                    let _ = load.reply.send((load.x, load.z, Err(err)));
+                }
+            }
+        }
+    }
+
+    fn collect_salvages(&mut self) {
+        for index in (0..self.salvages.len()).rev() {
+            let salvage = &mut self.salvages[index];
+            salvage.reads.retain_mut(|read| {
+                match self.store.take(read) {
+                    None => return true,
+                    Some(Ok(values)) => salvage.records.extend(first(values).map(|value| (std::mem::take(&mut read.keys[0]), value))),
+                    Some(Err(_)) => salvage.lost += 1,
+                }
+                false
+            });
+            if salvage.reads.is_empty() {
+                let Salvage { load, error, records, lost, .. } = self.salvages.swap_remove(index);
+                self.keep_unreadable(UnreadableChunk {
+                    dimension: load.dimension,
+                    x: load.x,
+                    z: load.z,
+                    error: error.to_string(),
+                    records,
+                    lost,
+                });
+                let _ = load.reply.send((load.x, load.z, Err(error)));
+            }
+        }
+    }
+
     #[tracing::instrument(name = "level", skip_all)]
     pub(super) fn collect(&mut self) {
         while let Ok(report) = self.reports.try_recv() {
             self.unresolved.report(report);
         }
+        self.keep_unreadable_chunks();
         self.collect_writes();
         self.recover();
         if !self.can_read() {
             return;
         }
-        let (store, codec, decodes) = (&mut self.store, &self.codec, &mut self.decodes);
-        let pool = compute_pool();
-        self.loads.retain_mut(|load| {
-            let Some(result) = store.take(&mut load.read) else { return true };
-            let (definition, x, z, reply) = (load.definition, load.x, load.z, load.reply.clone());
-            match result {
-                Ok(values) => match pool {
-                    Some(pool) => {
-                        let codec = codec.clone();
-                        pool.spawn(async move {
-                            let _ = reply.send((x, z, codec.decode_chunk(definition, x, z, &values)));
-                        })
-                        .detach();
-                    }
-                    None => decodes.push_back(Decode { values, definition, x, z, reply }),
-                },
-                Err(err) => {
-                    let _ = reply.send((x, z, Err(err)));
-                }
-            }
-            false
-        });
+        self.collect_loads();
+        self.collect_salvages();
+        let store = &mut self.store;
         self.players.retain_mut(|(read, reply)| {
             let Some(result) = store.take(read) else { return true };
             let _ = reply.send(result.map(first));
@@ -845,6 +991,16 @@ impl Driver {
         let values = self.wait(ticket)?;
         self.collect_writes();
         Ok(self.store.patch(held, &keys, values))
+    }
+
+    pub(super) fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
+        let keys = chunk_keys(dimension.id(), x, z, definition);
+        let values = self.get_many(keys.clone())?;
+        let result = self.codec.decode_chunk(definition, x, z, &values);
+        if let Err(err) = &result {
+            self.keep_unreadable(UnreadableChunk::new(dimension, x, z, err, keys, values));
+        }
+        result
     }
 
     pub(super) fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
