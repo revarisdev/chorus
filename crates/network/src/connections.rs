@@ -8,7 +8,8 @@ use crate::session::{LoginConfig, Session, SessionLatency};
 use crate::transport::{DisconnectRequest, SendBatchRequest, SessionId};
 use bedrock::network::info::MINECRAFT_EDITION_MOTD;
 use bedrock::network::motd::BedrockMOTD;
-use bevy_app::{App, Plugin, PreUpdate};
+use bedrock::protocol::v2259::enums::ConnectionFailReason;
+use bevy_app::{App, AppExit, Plugin, PostUpdate, PreUpdate};
 use bevy_ecs::prelude::*;
 use chorus_core::config::{NetworkLimitsConfig, ServerConfig};
 use chorus_core::schedule::Receive;
@@ -25,7 +26,11 @@ pub struct RawPacketReceived {
 pub enum NetworkSystems {
     Route,
     Flush,
+    /// In `Last` of the update that writes an `AppExit`, after the world is saved: transports deliver what they still hold.
+    Drain,
 }
+
+const SERVER_CLOSED: &str = "Server closed";
 
 pub struct NetworkPlugin;
 
@@ -39,7 +44,8 @@ impl Plugin for NetworkPlugin {
             .add_message::<DisconnectRequest>()
             .add_message::<RawPacketReceived>()
             .add_message::<SessionStateChanged>()
-            .add_systems(PreUpdate, enforce_timeouts);
+            .add_systems(PreUpdate, enforce_timeouts)
+            .add_systems(PostUpdate, close_on_exit.before(NetworkSystems::Flush));
     }
 
     fn finish(&self, app: &mut App) {
@@ -114,6 +120,15 @@ fn enforce_timeouts(mut sessions: Query<&mut Session>) {
     }
 }
 
+fn close_on_exit(mut exits: MessageReader<AppExit>, mut sessions: Query<&mut Session>) {
+    if exits.read().next().is_none() {
+        return;
+    }
+    for mut session in &mut sessions {
+        session.close_as(ConnectionFailReason::Shutdown, Some(SERVER_CLOSED));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +151,26 @@ mod tests {
             .unwrap();
         assert_eq!(world.query::<&Session>().iter(&world).count(), 0);
         assert!(state_is_empty(&world));
+    }
+
+    #[test]
+    fn stopping_the_server_tells_every_session_why() {
+        let mut app = App::new();
+        app.add_systems(PostUpdate, close_on_exit);
+        let (server, network) = (ServerConfig::default(), NetworkConfig::default());
+        let session = app.world_mut().spawn_empty().id();
+        let id = SessionId::new("test", "7", false);
+        let login = login_config(&server, &network, &id);
+        app.world_mut().entity_mut(session).insert(Session::new(session, id, login, &network.limits));
+        app.update();
+        assert!(!app.world().get::<Session>(session).unwrap().is_closed());
+
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let mut session = app.world_mut().get_mut::<Session>(session).unwrap();
+        assert!(session.is_closed());
+        let sent = session.take_outgoing();
+        assert!(sent.iter().any(|batch| batch.data.windows(SERVER_CLOSED.len()).any(|window| window == SERVER_CLOSED.as_bytes())));
     }
 
     fn state_is_empty(world: &World) -> bool {

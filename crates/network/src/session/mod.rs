@@ -312,6 +312,11 @@ impl Session {
     }
 
     pub fn close(&mut self, reason: Option<&str>) {
+        self.close_as(ConnectionFailReason::Disconnected, reason);
+    }
+
+    /// [`Session::close`] with the code the client shows and reports for the disconnect.
+    pub fn close_as(&mut self, code: ConnectionFailReason, reason: Option<&str>) {
         if self.is_closed() {
             return;
         }
@@ -319,7 +324,7 @@ impl Session {
         if let Some(reason) = reason {
             self.send_immediate(BedrockProtocol::DisconnectPacket(
                 DisconnectPacket {
-                    reason: ConnectionFailReason::Disconnected,
+                    reason: code,
                     message: Some(DisconnectMessage {
                         kick_message: reason.to_string(),
                         filtered_message: reason.to_string(),

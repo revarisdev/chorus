@@ -2,6 +2,7 @@ extern crate self as chorus;
 
 use crate::core::config::LevelConfig;
 use bevy_app::{App, AppExit, Plugin};
+use bevy_ecs::schedule::IntoScheduleConfigs;
 use tracing::{info, warn};
 
 pub mod plugins;
@@ -110,7 +111,8 @@ pub struct ShutdownPlugin;
 
 impl Plugin for ShutdownPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(app::PanicHandler(save_after_panic)).add_systems(bevy_app::Last, save_on_exit);
+        app.insert_resource(app::PanicHandler(save_after_panic))
+            .add_systems(bevy_app::Last, save_on_exit.before(network::NetworkSystems::Drain));
     }
 }
 
