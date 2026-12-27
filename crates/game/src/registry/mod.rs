@@ -157,7 +157,13 @@ fn autosave(world: &mut World, mut last: Local<Option<Instant>>) {
 
 pub fn open_level(mut commands: Commands, registry: Res<BlockRegistry>, settings: Res<LevelConfig>, seed_parser: Res<SeedParser>) {
     let path = Path::new(WORLDS_DIRECTORY).join(&settings.name);
-    let (mut level, state) = Level::open(path, &settings.name, settings.seed.parse_with(seed_parser.0), &registry, settings.database.compression);
+    let seed = settings.seed.parse_with(seed_parser.0);
+    let (mut level, state) = Level::try_open(&path, &settings.name, seed, &registry, settings.database.compression).unwrap_or_else(|err| {
+        error!("cannot open the world at {}: {err}", path.display());
+        chorus_server::logger::flush();
+        crate::console::shutdown();
+        std::process::exit(1);
+    });
     level.set_chunk_saving(settings.chunk_saving);
     level.set_retention_budget(settings.retention_budget);
     level.set_lookahead(settings.lookahead);
