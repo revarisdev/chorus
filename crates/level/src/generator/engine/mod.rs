@@ -32,7 +32,7 @@ pub use mail::{MailConsumer, MailRead};
 pub use retention::RetentionSize;
 
 use mail::phase_mail;
-use topology::phase_shape;
+use topology::{hop_limits, phase_reach};
 
 thread_local! {
     static RUNNING_PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
@@ -116,8 +116,9 @@ pub struct Engine<G: Generator> {
 impl<G: Generator> Engine<G> {
     pub fn new(generator: G) -> Self {
         let (completions_tx, completions_rx) = crossbeam_channel::unbounded();
-        let (reach, hops) = phase_shape::<G>();
         let footprints = footprints::<G>();
+        let reach = phase_reach(&footprints);
+        let hops = hop_limits::<G>();
         let extent = footprint::extent(&footprints);
         let regions = footprints.iter().map(|(&key, cells)| (key, CellSet::new(cells, 0))).collect();
         let (mail_reads, mail_consumers) = phase_mail::<G>();

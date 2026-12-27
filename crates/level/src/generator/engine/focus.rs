@@ -39,14 +39,22 @@ impl<G: Generator> Engine<G> {
         self.pending_dispatch.push(Reverse((priority, key)));
     }
 
-    pub(super) fn note_demand(&mut self, key: TaskKey, demand_rank: Option<u64>) {
+    /// Moves a task and everything it still waits for up to the place of the task that asked for it.
+    pub(super) fn note_demand(&mut self, key: TaskKey, demand_rank: Option<u64>, order: u64) {
         let Some(demand_rank) = demand_rank else { return };
-        if self.graph.tasks[key].demand_rank.is_some_and(|known| known <= demand_rank) {
-            return;
-        }
-        self.graph.tasks[key].demand_rank = Some(demand_rank);
-        if matches!(self.graph.tasks[key].status, TaskStatus::Pending { remaining: 0 }) && self.priority_of(key) != self.graph.tasks[key].priority {
-            self.enqueue(key);
+        let mut demanded = vec![key];
+        while let Some(key) = demanded.pop() {
+            let Some(task) = self.graph.tasks.get_mut(key) else { continue };
+            let known = task.demand_rank.is_some_and(|known| known <= demand_rank) && task.order <= order;
+            if known || matches!(task.status, TaskStatus::Done(_)) {
+                continue;
+            }
+            task.demand_rank = Some(task.demand_rank.map_or(demand_rank, |known| known.min(demand_rank)));
+            task.order = task.order.min(order);
+            demanded.extend(task.deps.iter().copied());
+            if matches!(task.status, TaskStatus::Pending { remaining: 0 }) && self.priority_of(key) != self.graph.tasks[key].priority {
+                self.enqueue(key);
+            }
         }
     }
 
