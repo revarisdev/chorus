@@ -114,8 +114,11 @@ fn env_filter<S>(log: &LogConfig) -> impl Filter<S> + 'static
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let user = EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).parse_lossy(log.level.clone());
-    user.and(QuietDependencies::new(log))
+    user_filter(log).and(QuietDependencies::new(log))
+}
+
+fn user_filter(log: &LogConfig) -> EnvFilter {
+    EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).parse_lossy(log.filters().join(","))
 }
 
 /// Installs the logger from the `[log]` config section before startup.
@@ -145,17 +148,24 @@ impl Default for LogConfig {
     }
 }
 
+impl LogConfig {
+    fn filters(&self) -> Vec<&str> {
+        self.level.split(',').map(str::trim).filter(|filter| !filter.is_empty()).collect()
+    }
+}
+
 impl ConfigSection for LogConfig {
     const NAME: &'static str = "log";
 
     fn validate(&self) -> Result<(), String> {
-        let level = &self.level;
-        EnvFilter::builder().parse(level).map_err(|err| format!("level {level:?} is not a log filter: {err}"))?;
-        let filters = || level.split(',').map(str::trim).filter(|filter| !filter.is_empty());
-        if filters().any(is_level) {
+        let filters = self.filters();
+        EnvFilter::builder()
+            .parse(filters.join(","))
+            .map_err(|err| format!("level {:?} is not a log filter: {err}", self.level))?;
+        if filters.iter().any(|filter| is_level(filter)) {
             return Ok(());
         }
-        match filters().find(|filter| !filter.contains(['=', '[']) && !names_module(filter)) {
+        match filters.iter().find(|filter| !filter.contains(['=', '[']) && !names_module(filter)) {
             Some(word) => Err(format!(
                 "level {word:?} is not one of off, error, warn, info, debug, trace. To log a single module, write \"{word}=trace\""
             )),
@@ -334,6 +344,18 @@ mod tests {
             "chorus_game[tick]=trace,warn",
         ] {
             assert_eq!(with_level(level).validate(), Ok(()), "{level}");
+        }
+    }
+
+    #[test]
+    fn spaces_between_filters_change_nothing() {
+        let filter = |level: &str| {
+            let log = with_level(level);
+            assert_eq!(log.validate(), Ok(()), "{level:?}");
+            user_filter(&log).to_string()
+        };
+        for level in ["chorus_level=debug, warn", " chorus_level=debug ,warn", "chorus_level=debug,warn, "] {
+            assert_eq!(filter(level), filter("chorus_level=debug,warn"), "{level:?}");
         }
     }
 
