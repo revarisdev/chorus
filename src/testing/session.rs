@@ -557,6 +557,7 @@ session_without! {
 }
 
 mod explosions;
+mod kill;
 
 mod teleport;
 
