@@ -128,3 +128,34 @@ fn xuid_of(context: &mut CommandContext, name: &str) -> String {
         .find(|identity| identity.name().eq_ignore_ascii_case(name))
         .map_or_else(String::new, |identity| identity.xuid().to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::command_result::CommandResult;
+    use crate::console::Console;
+    use crate::registry::command_registry::CommandRegistry;
+    use bevy_ecs::prelude::World;
+    use chorus_core::config::PermissionConfig;
+
+    #[test]
+    fn group_add_and_remove_use_the_group_that_was_typed() {
+        let mut registry = CommandRegistry::new();
+        registry.register_dynamic(PERMISSION_COMMAND.clone());
+        let config = PermissionConfig {
+            groups: ["vip", "group"].map(|name| (name.to_owned(), vec!["test.node".to_owned()])).into(),
+            ..PermissionConfig::default()
+        };
+        let mut world = World::new();
+        world.insert_resource(registry);
+        world.insert_resource(Permissions::from_config(&config));
+        let console = world.spawn(Console).id();
+        let mut run = |line: &str| {
+            assert_eq!(CommandRegistry::dispatch(&mut CommandContext::new(&mut world, console), line), CommandResult::Succeeded, "{line}");
+            world.resource::<Permissions>().groups_of("Steve", "")
+        };
+        assert_eq!(run("permission group add Steve vip"), ["vip"]);
+        assert_eq!(run("permission group add Steve group"), ["group", "vip"]);
+        assert_eq!(run("permission group remove Steve vip"), ["group"]);
+    }
+}
