@@ -25,6 +25,7 @@ const PLAINS: i32 = 1;
 
 const TAG_DATA_3D: u8 = 0x2b;
 const TAG_VERSION: u8 = 0x2c;
+const TAG_DATA_2D: u8 = 0x2d;
 const TAG_SUB_CHUNK: u8 = 0x2f;
 const TAG_LEGACY_TERRAIN: u8 = 0x30;
 const TAG_BLOCK_ENTITY: u8 = 0x31;
@@ -41,6 +42,7 @@ pub(super) fn chunk_keys(dimension: i32, x: i32, z: i32, definition: DimensionDe
         key(dimension, x, z, TAG_OLD_VERSION, None),
         key(dimension, x, z, TAG_LEGACY_TERRAIN, None),
         key(dimension, x, z, TAG_DATA_3D, None),
+        key(dimension, x, z, TAG_DATA_2D, None),
         key(dimension, x, z, TAG_BLOCK_ENTITY, None),
         key(dimension, x, z, TAG_PENDING_TICKS, None),
         key(dimension, x, z, TAG_RANDOM_TICKS, None),
@@ -272,7 +274,7 @@ impl ChunkCodec {
         let mut values = values.iter();
         let mut next = || values.next().and_then(Option::as_deref);
         let (version, old_version, legacy_terrain) = (next(), next(), next());
-        let (data_3d, entities, scheduled_ticks, random_ticks) = (next(), next(), next(), next());
+        let (data_3d, data_2d, entities, scheduled_ticks, random_ticks) = (next(), next(), next(), next(), next());
         let stored_sub_chunks: Vec<Option<&[u8]>> = values.map(Option::as_deref).collect();
         if stored_sub_chunks.iter().all(Option::is_none) {
             if legacy_terrain.is_some() {
@@ -285,9 +287,10 @@ impl ChunkCodec {
 
         let min = definition.min_sub_chunk_y();
         let count = definition.sub_chunk_count();
-        let biomes = match data_3d {
-            Some(data) => decode_biomes(data, count)?,
-            None => vec![[PLAINS; 4096]; count],
+        let biomes = match (data_3d, data_2d) {
+            (Some(data), _) => decode_biomes(data, count)?,
+            (None, Some(data)) => vec![decode_biomes_2d(data)?; count],
+            (None, None) => vec![[PLAINS; 4096]; count],
         };
 
         let mut ids = HashMap::new();
@@ -561,6 +564,11 @@ fn read_indices(reader: &mut &[u8], bits: usize) -> StorageResult<[u16; 4096]> {
     Ok(indices)
 }
 
+fn decode_biomes_2d(data: &[u8]) -> StorageResult<[i32; 4096]> {
+    let columns = data.get(512..768).ok_or(StorageError::Malformed("biome map"))?;
+    Ok(std::array::from_fn(|index| i32::from(columns[(((index >> 4) & 15) << 4) | (index >> 8)])))
+}
+
 fn decode_biomes(data: &[u8], count: usize) -> StorageResult<Vec<[i32; 4096]>> {
     let mut reader = data.get(512..).ok_or(StorageError::Malformed("biome heightmap"))?;
     let mut sections: Vec<[i32; 4096]> = Vec::with_capacity(count);
@@ -784,6 +792,18 @@ mod tests {
         let tag = nbtx::Compound::from_iter([("name".into(), nbtx::Value::String("minecraft:wool".into())), ("val".into(), nbtx::Value::Short(14))]);
         nbtx::to_le_bytes_in(&mut block, &nbtx::Value::Compound(tag)).unwrap();
         assert!(storage.codec.read_block(&mut block.as_slice(), &mut HashMap::new()).is_err(), "the colour would be lost");
+    }
+
+    #[test]
+    fn a_chunk_from_before_biomes_had_a_height_keeps_them() {
+        let (_world, mut storage, original) = stored_chunk("flat-biomes");
+        let mut data = vec![0; 512];
+        data.extend((0..=255u8).collect::<Vec<_>>());
+        storage.put(key(0, 7, 8, TAG_DATA_2D, None), data);
+        assert_eq!(load(&mut storage).unwrap().unwrap().get_biome(3, 70, 9), original.get_biome(3, 70, 9));
+        storage.delete(key(0, 7, 8, TAG_DATA_3D, None));
+        let loaded = load(&mut storage).unwrap().unwrap();
+        assert_eq!([loaded.get_biome(3, -64, 9), loaded.get_biome(3, 319, 9), loaded.get_biome(15, 0, 2)], [Some(147), Some(147), Some(47)]);
     }
 
     #[test]
