@@ -79,10 +79,12 @@ pub type LoadResult = (i32, i32, StorageResult<Option<Chunk>>);
 pub type PlayerRead = StorageResult<Option<Vec<u8>>>;
 pub type EntitiesResult = (DimensionType, i32, i32, StorageResult<StoredActors>);
 
+/// The actors of a chunk. `ids` and `entities` are in the same order.
 #[derive(Debug, Default)]
 pub struct StoredActors {
     pub ids: Vec<i64>,
     pub entities: Vec<nbtx::Value>,
+    pub unreadable: Vec<i64>,
 }
 
 /// Actor records and the lists of the chunks they are in, written together or not at all.
@@ -458,6 +460,24 @@ mod tests {
         assert_eq!(loaded.ids, [7, 9]);
         assert_eq!(loaded.entities, storage.load_entities(DimensionType::Overworld, 1, -1).unwrap());
         assert!(empty.unwrap().entities.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_actor_does_not_hide_the_others() {
+        let world = TempWorld::new("unreadable-actor");
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let actor = nbtx::Value::Compound(nbtx::Compound::new());
+        let mut batch = ActorBatch::default();
+        batch.0.put(actor_key(&7i64.to_le_bytes()), b"broken");
+        batch.put(9, &actor).unwrap();
+        batch.list(DimensionType::Overworld, 1, -1, [7, 9]);
+        storage.save_actors(batch);
+        let (reply, replies) = unbounded();
+        storage.request_entities(DimensionType::Overworld, 1, -1, reply);
+        settle(&mut storage);
+
+        let loaded = replies.try_recv().unwrap().3.unwrap();
+        assert_eq!((loaded.ids, loaded.entities, loaded.unreadable), (vec![9], vec![actor], vec![7]));
     }
 
     #[test]

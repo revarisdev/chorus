@@ -1,4 +1,4 @@
-use super::{StorageError, StorageResult};
+use super::{StorageError, StorageResult, StoredActors};
 use crate::chunk::{BlockEntity, Chunk};
 use crate::dimension_definition::DimensionDefinition;
 use crate::dimension_type::DimensionType;
@@ -454,12 +454,22 @@ fn decode_pending_ticks(data: &[u8], queue: TickQueue, resolve: impl Fn(&nbtx::C
         .collect()
 }
 
-pub(super) fn decode_entities(values: Vec<Option<Vec<u8>>>) -> StorageResult<Vec<nbtx::Value>> {
-    let mut entities = Vec::with_capacity(values.len());
-    for data in values.into_iter().flatten() {
-        entities.push(nbtx::from_le_bytes(&mut data.as_slice())?);
+pub(super) fn decode_actors(ids: Vec<i64>, values: Vec<Option<Vec<u8>>>) -> StoredActors {
+    let mut actors = StoredActors::default();
+    for (id, data) in ids.into_iter().zip(values) {
+        let Some(data) = data else { continue };
+        match nbtx::from_le_bytes(&mut data.as_slice()) {
+            Ok(nbt) => {
+                actors.ids.push(id);
+                actors.entities.push(nbt);
+            }
+            Err(err) => {
+                warn!("failed to read actor {id}, leaving it as it is stored: {err}");
+                actors.unreadable.push(id);
+            }
+        }
     }
-    Ok(entities)
+    actors
 }
 
 pub(super) fn digp_key(dimension: i32, x: i32, z: i32) -> Vec<u8> {

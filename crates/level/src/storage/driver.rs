@@ -1,4 +1,4 @@
-use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_entities, digp_key, player_key};
+use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_actors, digp_key, player_key};
 use super::level_data::{LevelData, read_level_data, write_level_data};
 use super::{EntitiesResult, HoldState, LoadResult, PlayerRead, StorageResult, StoredActors, database_error};
 use crate::dimension_definition::DimensionDefinition;
@@ -193,8 +193,12 @@ fn first(values: Values) -> Option<Vec<u8>> {
     values.into_iter().next().flatten()
 }
 
-fn actor_keys(ids: &[u8]) -> Vec<Vec<u8>> {
-    ids.as_chunks::<8>().0.iter().map(|id| actor_key(id)).collect()
+fn actor_ids(list: &[u8]) -> Vec<i64> {
+    list.as_chunks::<8>().0.iter().map(|id| i64::from_le_bytes(*id)).collect()
+}
+
+fn actor_keys(ids: &[i64]) -> Vec<Vec<u8>> {
+    ids.iter().map(|id| actor_key(&id.to_le_bytes())).collect()
 }
 
 impl Drop for Driver {
@@ -479,9 +483,9 @@ impl Driver {
             let result = match &mut load.stage {
                 EntityStage::Ids(read) => match read.take(&mut store.db).map(|result| result.map(first)) {
                     None => return true,
-                    Some(Ok(Some(ids))) => {
-                        load.ids = ids.as_chunks::<8>().0.iter().map(|id| i64::from_le_bytes(*id)).collect();
-                        load.stage = EntityStage::Actors(store.read(actor_keys(&ids)));
+                    Some(Ok(Some(list))) => {
+                        load.ids = actor_ids(&list);
+                        load.stage = EntityStage::Actors(store.read(actor_keys(&load.ids)));
                         return true;
                     }
                     Some(Ok(None)) => Ok(StoredActors::default()),
@@ -489,10 +493,7 @@ impl Driver {
                 },
                 EntityStage::Actors(read) => match read.take(&mut store.db) {
                     None => return true,
-                    Some(values) => values.and_then(decode_entities).map(|entities| StoredActors {
-                        ids: std::mem::take(&mut load.ids),
-                        entities,
-                    }),
+                    Some(values) => values.map(|values| decode_actors(std::mem::take(&mut load.ids), values)),
                 },
             };
             let _ = load.reply.send((dimension, x, z, result));
@@ -585,10 +586,10 @@ impl Driver {
     }
 
     pub(super) fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
-        match self.get(digp_key(dimension.id(), x, z))? {
-            Some(ids) => decode_entities(self.get_many(actor_keys(&ids))?),
-            None => Ok(Vec::new()),
-        }
+        let Some(list) = self.get(digp_key(dimension.id(), x, z))? else { return Ok(Vec::new()) };
+        let ids = actor_ids(&list);
+        let values = self.get_many(actor_keys(&ids))?;
+        Ok(decode_actors(ids, values).entities)
     }
 
     pub(super) fn chunk_positions(&mut self, dimension: DimensionType) -> StorageResult<Vec<(i32, i32)>> {

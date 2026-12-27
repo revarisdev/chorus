@@ -22,8 +22,29 @@ pub type LoadActor = fn(&mut World, &nbtx::Value, DimensionId) -> Option<Entity>
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ActorIdentifier(pub &'static str);
 
+/// The id an actor is stored under, which is not its unique id in worlds from other servers.
+#[derive(Component, Clone, Copy, Debug)]
+struct StoredId(i64);
+
+/// The actors stored in a chunk. The dormant ones have no entity, so what is stored of them stays untouched.
+#[derive(Default)]
+struct StoredList {
+    live: Vec<i64>,
+    dormant: Vec<i64>,
+}
+
+impl StoredList {
+    fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.dormant.is_empty()
+    }
+
+    fn ids(&self) -> impl Iterator<Item = i64> {
+        self.live.iter().chain(&self.dormant).copied()
+    }
+}
+
 #[derive(Resource, Default)]
-struct StoredActorChunks(HashMap<ActorChunk, Vec<i64>>);
+struct StoredActorChunks(HashMap<ActorChunk, StoredList>);
 
 #[derive(Resource, Default)]
 pub struct DeferredActorSaves(HashMap<ActorChunk, bool>);
@@ -180,7 +201,11 @@ fn spawn_loaded_actors(world: &mut World) {
     if replies.is_empty() {
         return;
     }
-    let mut live: HashSet<i64> = world.query_filtered::<&ActorId, Without<Despawn>>().iter(world).map(|actor| actor.unique_id).collect();
+    let mut live: HashSet<i64> = world
+        .query_filtered::<(&ActorId, Option<&StoredId>), Without<Despawn>>()
+        .iter(world)
+        .map(|(actor, stored)| stored.map_or(actor.unique_id, |stored| stored.0))
+        .collect();
     for (dimension, x, z, loaded) in replies {
         let dimension_id = DimensionId(dimension.id());
         let chunk = (dimension_id, x, z);
@@ -200,16 +225,23 @@ fn spawn_loaded_actors(world: &mut World) {
             world.resource_mut::<ActorLoadQueue>().push(chunk);
             continue;
         }
-        let new: Vec<bool> = stored.ids.iter().map(|id| live.insert(*id)).collect();
-        if !stored.ids.is_empty() {
-            world.resource_mut::<StoredActorChunks>().0.entry(chunk).or_insert(stored.ids);
-        }
-        for (nbt, _) in stored.entities.iter().zip(new).filter(|(_, new)| *new) {
-            let load = identifier(nbt).and_then(|identifier| world.resource::<ActorRegistry>().get(identifier.as_str()).map(|kind| kind.load));
-            if let Some(load) = load {
-                load(world, nbt, dimension_id);
+        let mut list = StoredList {
+            live: Vec::new(),
+            dormant: stored.unreadable,
+        };
+        for (id, nbt) in stored.ids.into_iter().zip(stored.entities) {
+            if !live.contains(&id) {
+                let load = identifier(&nbt).and_then(|identifier| world.resource::<ActorRegistry>().get(identifier.as_str()).map(|kind| kind.load));
+                let Some(entity) = load.and_then(|load| load(world, &nbt, dimension_id)) else {
+                    list.dormant.push(id);
+                    continue;
+                };
+                world.entity_mut(entity).insert(StoredId(id));
+                live.insert(id);
             }
+            list.live.push(id);
         }
+        world.resource_mut::<StoredActorChunks>().0.insert(chunk, list);
     }
 }
 
@@ -261,12 +293,13 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
     let selected = |chunk: &ActorChunk| only.is_none_or(|only| only.contains(chunk)) && !blocked.contains(chunk);
 
     let mut stored = std::mem::take(&mut world.resource_mut::<StoredActorChunks>().0);
-    let listed: HashSet<i64> = stored.iter().filter(|(chunk, _)| selected(chunk)).flat_map(|(_, ids)| ids).copied().collect();
+    let listed: HashSet<i64> = stored.iter().filter(|(chunk, _)| selected(chunk)).flat_map(|(_, list)| &list.live).copied().collect();
     let actors: Vec<SavedActor> = scan
         .iter(world)
         .filter_map(|(entity, kind, actor, transform, dimension)| {
             let chunk = (*dimension, (transform.position.x.floor() as i32) >> 4, (transform.position.z.floor() as i32) >> 4);
-            (selected(&chunk) || listed.contains(&actor.unique_id)).then_some((entity, kind.0, actor.unique_id, chunk))
+            let id = world.get::<StoredId>(entity).map_or(actor.unique_id, |stored| stored.0);
+            (selected(&chunk) || listed.contains(&id)).then_some((entity, kind.0, id, chunk))
         })
         .collect();
 
@@ -285,9 +318,9 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
     }
 
     let mut changed: HashSet<ActorChunk> = homes.values().flatten().copied().collect();
-    for (chunk, ids) in &mut stored {
-        let before = ids.len();
-        ids.retain(|id| match homes.get(id) {
+    for (chunk, list) in &mut stored {
+        let before = list.live.len();
+        list.live.retain(|id| match homes.get(id) {
             Some(home) => home.is_none_or(|home| home == *chunk),
             None if selected(chunk) => {
                 batch.delete(*id);
@@ -295,34 +328,43 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
             }
             None => true,
         });
-        if ids.len() != before {
+        if list.live.len() != before {
             changed.insert(*chunk);
         }
     }
     for (id, home) in homes {
         if let Some(chunk) = home {
-            let ids = stored.entry(chunk).or_default();
-            if !ids.contains(&id) {
-                ids.push(id);
+            let list = stored.entry(chunk).or_default();
+            if !list.live.contains(&id) {
+                list.live.push(id);
             }
         }
     }
     for chunk @ (dimension, x, z) in changed {
         if let Some(dimension) = DimensionType::from_id(dimension.0) {
-            batch.list(dimension, x, z, stored[&chunk].iter().copied());
+            batch.list(dimension, x, z, stored[&chunk].ids());
         }
     }
     storage.save_actors(batch);
 
-    stored.retain(|chunk, ids| !ids.is_empty() && !(despawn && selected(chunk)));
-    world.resource_mut::<StoredActorChunks>().0 = stored;
     if despawn {
-        for (entity, .., chunk) in actors {
+        let mut staying = HashSet::new();
+        for (entity, _, id, chunk) in actors {
             if selected(&chunk) {
                 world.entity_mut(entity).insert(Despawn);
+            } else {
+                staying.insert(id);
+            }
+        }
+        for (_, list) in stored.iter_mut().filter(|(chunk, _)| selected(chunk)) {
+            list.dormant.extend(list.live.extract_if(.., |id| !staying.contains(id)));
+            if list.live.is_empty() {
+                list.dormant.clear();
             }
         }
     }
+    stored.retain(|_, list| !list.is_empty());
+    world.resource_mut::<StoredActorChunks>().0 = stored;
 }
 
 pub fn save_unloaded_chunk_actors(world: &mut World, mut scan: Local<Option<ActorScan>>) {
@@ -564,8 +606,7 @@ mod tests {
     #[test]
     fn an_actor_that_crossed_into_a_chunk_that_is_still_loading_stays_stored() {
         let (mut world, directory) = world_with_level("into_loading");
-        world.run_system_once(load_chunk_actors).unwrap();
-        finish_actor_loads(&mut world);
+        load_actors(&mut world);
         let mob = pig(&mut world, 7);
         save_all_actors(&mut world);
         load(&mut world, 2, -1);
@@ -577,7 +618,7 @@ mod tests {
 
         finish_actor_loads(&mut world);
         save_all_actors(&mut world);
-        assert_eq!(stored(&mut world, 2, -1).len(), 1);
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (0, 1));
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -593,13 +634,68 @@ mod tests {
             storage.save_entities(DimensionType::Overworld, x, -1, &[(7, nbt.clone())], &HashSet::new(), &[]).unwrap();
         }
         load(&mut world, 2, -1);
-        world.run_system_once(load_chunk_actors).unwrap();
-        finish_actor_loads(&mut world);
+        load_actors(&mut world);
         assert_eq!(world.query::<&ActorId>().iter(&world).count(), 1);
 
         save_all_actors(&mut world);
 
         assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (1, 0));
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn stored_tag(identifier: &str, unique_id: i64) -> nbtx::Value {
+        let mut tag = crate::actor::kind::base_tag("test:mob", &ActorId { unique_id, runtime_id: 0 }, &Transform::at(Vec3::new(20.5, 64.0, -3.25)), true, 0.0);
+        tag.insert("identifier".into(), nbtx::Value::String(identifier.into()));
+        tag.insert("CustomName".into(), nbtx::Value::String("Bessie".into()));
+        nbtx::Value::Compound(tag)
+    }
+
+    fn store(world: &World, x: i32, z: i32, entities: &[(i64, nbtx::Value)]) {
+        let storage = levels::default_level(world).storage().unwrap();
+        storage.save_entities(DimensionType::Overworld, x, z, entities, &HashSet::new(), &[]).unwrap();
+    }
+
+    fn load_actors(world: &mut World) {
+        world.run_system_once(load_chunk_actors).unwrap();
+        finish_actor_loads(world);
+    }
+
+    #[test]
+    fn actors_of_unknown_kinds_stay_stored_as_they_are() {
+        let (mut world, directory) = world_with_level("unknown");
+        let cow = stored_tag("test:cow", 5);
+        store(&world, 1, -1, &[(5, cow.clone()), (7, stored_tag("test:mob", 7))]);
+        load_actors(&mut world);
+        let mob = world.query_filtered::<Entity, With<ActorId>>().single(&world).unwrap();
+
+        save_all_actors(&mut world);
+        assert_eq!(stored(&mut world, 1, -1).len(), 2);
+        world.despawn(mob);
+        save_all_actors(&mut world);
+        assert_eq!(stored(&mut world, 1, -1), std::slice::from_ref(&cow));
+        unload(&mut world, 1, -1);
+        save_all_actors(&mut world);
+
+        assert_eq!(stored(&mut world, 1, -1), [cow]);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_actor_stored_under_another_id_is_not_stored_twice() {
+        let (mut world, directory) = world_with_level("other_id");
+        store(&world, 1, -1, &[(5, stored_tag("test:mob", 7))]);
+        load_actors(&mut world);
+        assert_eq!(world.query::<&ActorId>().single(&world).unwrap().unique_id, 7);
+
+        save_all_actors(&mut world);
+        assert_eq!(stored(&mut world, 1, -1).len(), 1);
+        let mob = world.query_filtered::<Entity, With<ActorId>>().single(&world).unwrap();
+        world.despawn(mob);
+        save_all_actors(&mut world);
+
+        assert!(stored(&mut world, 1, -1).is_empty());
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
