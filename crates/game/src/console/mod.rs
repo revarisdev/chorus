@@ -167,7 +167,11 @@ fn completion_param(parameter: &CommandParameter, registry: &CommandRegistry, co
 fn handle_interrupt(mut exit: MessageWriter<AppExit>, mut handled: Local<bool>) {
     if !*handled && interrupted() {
         *handled = true;
-        info!("stopping, press ctrl+c again to exit without saving");
+        if hung_up() {
+            info!("stopping, the terminal was closed");
+        } else {
+            info!("stopping, press ctrl+c again to exit without saving");
+        }
         exit.write(AppExit::Success);
     }
 }
