@@ -84,13 +84,15 @@ struct PlayerBackup {
 
 enum EntityStage {
     Ids(Read),
-    Actors(Read),
+    /// One read for each actor, so a damaged one doesn't hide the others.
+    Actors(Vec<Read>),
 }
 
 impl EntityStage {
-    fn read_mut(&mut self) -> &mut Read {
+    fn reads_mut(&mut self) -> &mut [Read] {
         match self {
-            Self::Ids(read) | Self::Actors(read) => read,
+            Self::Ids(read) => std::slice::from_mut(read),
+            Self::Actors(reads) => reads,
         }
     }
 }
@@ -622,7 +624,7 @@ impl Driver {
         };
         let reads = (self.loads.iter_mut().map(|load| &mut load.read))
             .chain(self.players.iter_mut().map(|(read, _)| read))
-            .chain(self.entities.iter_mut().map(|load| load.stage.read_mut()))
+            .chain(self.entities.iter_mut().flat_map(|load| load.stage.reads_mut()))
             .chain(self.backups.iter_mut().map(|backup| &mut backup.read))
             .chain(self.salvages.iter_mut().flat_map(|salvage| &mut salvage.reads));
         for read in reads {
@@ -905,16 +907,29 @@ impl Driver {
                     None => return true,
                     Some(Ok(Some(list))) => {
                         load.ids = actor_ids(&list);
-                        load.stage = EntityStage::Actors(store.read(actor_keys(&load.ids)));
+                        load.stage = EntityStage::Actors(actor_keys(&load.ids).into_iter().map(|key| store.read(vec![key])).collect());
                         return true;
                     }
                     Some(Ok(None)) => Ok(StoredActors::default()),
                     Some(Err(err)) => Err(err),
                 },
-                EntityStage::Actors(read) => match store.take(read) {
-                    None => return true,
-                    Some(values) => values.map(|values| decode_actors(std::mem::take(&mut load.ids), values)),
-                },
+                EntityStage::Actors(reads) => {
+                    if !reads.iter().all(|read| store.db.is_done(&read.ticket)) {
+                        return true;
+                    }
+                    let mut unreadable = Vec::new();
+                    let values = std::iter::zip(&load.ids, reads).map(|(&id, read)| match store.take(read)? {
+                        Ok(values) => first(values),
+                        Err(err) => {
+                            error!("failed to read actor {id} of chunk ({x}, {z}) in {}, leaving it as it is stored: {err}", dimension.name());
+                            unreadable.push(id);
+                            None
+                        }
+                    });
+                    let mut actors = decode_actors(load.ids.clone(), values.collect());
+                    actors.unreadable.append(&mut unreadable);
+                    Ok(actors)
+                }
             };
             let _ = load.reply.send((dimension, x, z, result));
             false

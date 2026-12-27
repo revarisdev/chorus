@@ -136,6 +136,14 @@ impl Drop for TempWorld {
     }
 }
 
+pub(super) fn damage_table(world: &TempWorld) {
+    let mut files = std::fs::read_dir(world.0.join("db")).unwrap().map(|entry| entry.unwrap().path());
+    let table = files.find(|path| path.extension().is_some_and(|extension| extension == "ldb")).unwrap();
+    let mut bytes = std::fs::read(&table).unwrap();
+    bytes[100..164].iter_mut().for_each(|byte| *byte ^= 0xff);
+    std::fs::write(&table, bytes).unwrap();
+}
+
 pub(super) fn registry() -> BlockRegistry {
     let mut registry = BlockRegistry::new();
     registry.register_all(DEFINITIONS.iter().copied());

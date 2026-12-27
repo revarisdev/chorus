@@ -530,6 +530,37 @@ mod tests {
     }
 
     #[test]
+    fn actors_in_a_damaged_table_do_not_hide_the_readable_ones() {
+        let world = TempWorld::new("damaged-actors");
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let mut random = Lcg::new(3);
+        let mut batch = ActorBatch::default();
+        for id in 0..8 {
+            let noise = (0..20_000).map(|_| random.below(16) as u8).collect();
+            batch
+                .put(id, &nbtx::Value::Compound(nbtx::Compound::from_iter([("noise".into(), nbtx::Value::ByteArray(noise))])))
+                .unwrap();
+        }
+        batch.list(DimensionType::Overworld, 1, -1, 0..8);
+        storage.save_actors(batch);
+        storage.close().unwrap();
+        drop(storage);
+        damage_table(&world);
+
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let (reply, replies) = unbounded();
+        storage.request_entities(DimensionType::Overworld, 1, -1, reply);
+        settle(&mut storage);
+
+        let mut loaded = replies.try_recv().unwrap().3.unwrap();
+        assert!(!loaded.unreadable.is_empty() && !loaded.ids.is_empty());
+        assert_eq!(loaded.ids.len(), loaded.entities.len());
+        loaded.ids.append(&mut loaded.unreadable);
+        loaded.ids.sort_unstable();
+        assert_eq!(loaded.ids, Vec::from_iter(0..8));
+    }
+
+    #[test]
     fn a_database_without_current_is_refused_unless_its_logs_hold_everything() {
         let world = TempWorld::new("no-current");
         let registry = registry();

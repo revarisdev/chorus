@@ -830,11 +830,7 @@ mod tests {
         let (world, mut storage, _) = stored_chunk("damaged-table");
         storage.close().unwrap();
         drop(storage);
-        let mut files = std::fs::read_dir(world.0.join("db")).unwrap().map(|entry| entry.unwrap().path());
-        let table = files.find(|path| path.extension().is_some_and(|extension| extension == "ldb")).unwrap();
-        let mut bytes = std::fs::read(&table).unwrap();
-        bytes[100..164].iter_mut().for_each(|byte| *byte ^= 0xff);
-        std::fs::write(&table, bytes).unwrap();
+        damage_table(&world);
 
         let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
         let (reply, replies) = crossbeam_channel::unbounded();
