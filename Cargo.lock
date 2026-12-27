@@ -1915,6 +1915,7 @@ name = "chorus_structure_data"
 version = "0.0.1"
 dependencies = [
  "bedrock_vanilla",
+ "bevy_tasks",
  "nbtx",
  "tracing",
 ]

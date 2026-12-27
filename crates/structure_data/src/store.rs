@@ -1,8 +1,8 @@
+use bevy_tasks::ComputeTaskPool;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pack::PackSet;
 use super::packs::GRID_EXTENSION;
@@ -12,6 +12,7 @@ use super::source::PackSource;
 use super::template::{Jigsaw, StateKind, Template, TemplateBlock};
 
 const MAX_HORIZONTAL_SIZE: u16 = 256;
+const PARSE_BATCH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateTooLarge {
@@ -53,30 +54,14 @@ fn parse_bytes(entry: &str, bytes: &[u8]) -> Result<Parsed, String> {
 }
 
 fn parse_all(packs: &PackSet, entries: &[(String, String)]) -> Vec<Result<Parsed, String>> {
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get()).clamp(1, entries.len().max(1));
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<Result<Parsed, String>>> = (0..entries.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((_, entry)) = entries.get(at) else { break };
-                        done.push((at, parse(packs, entry)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        for worker in workers {
-            for (at, result) in worker.join().expect("template reader thread") {
-                results[at] = Some(result);
-            }
+    let parse_part = |part: &[(String, String)]| -> Vec<Result<Parsed, String>> { part.iter().map(|(_, entry)| parse(packs, entry)).collect() };
+    let Some(pool) = ComputeTaskPool::try_get() else { return parse_part(entries) };
+    let parts = pool.scope(|scope| {
+        for part in entries.chunks(PARSE_BATCH) {
+            scope.spawn(async move { parse_part(part) });
         }
     });
-    results.into_iter().map(|result| result.expect("every template is parsed")).collect()
+    parts.into_iter().flatten().collect()
 }
 
 impl TemplateStore {
