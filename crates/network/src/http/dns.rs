@@ -4,10 +4,17 @@ use sansio_dns::{Config, IpLookup, IpStrategy, Progress, QueryId, Resolver, Tran
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use tracing::info;
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_DATAGRAM_SIZE: usize = 4096;
+
+#[cfg(unix)]
+const FALLBACK_SERVERS: [Ipv4Addr; 3] = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
 type Sockets = HashMap<QueryId, (SocketAddr, UdpSocket)>;
 
@@ -107,7 +114,32 @@ fn is_scoped(address: &IpAddr) -> bool {
 
 #[cfg(unix)]
 pub fn system_config() -> Result<Config> {
-    Ok(Config::from_resolv_conf(&std::fs::read("/etc/resolv.conf")?))
+    let termux = std::env::var_os("PREFIX")
+        .filter(|prefix| !prefix.is_empty())
+        .map(|prefix| PathBuf::from(prefix).join("etc/resolv.conf"));
+    let files = std::iter::once(PathBuf::from("/etc/resolv.conf")).chain(termux);
+    Ok(resolv_conf(files).map_or_else(fallback_config, |text| Config::from_resolv_conf(&text)))
+}
+
+#[cfg(unix)]
+fn resolv_conf(files: impl IntoIterator<Item = PathBuf>) -> Option<Vec<u8>> {
+    files.into_iter().filter_map(|file| std::fs::read(file).ok()).find(|text| names_a_server(text))
+}
+
+#[cfg(unix)]
+fn names_a_server(text: &[u8]) -> bool {
+    text.split(|&byte| byte == b'\n').any(|line| {
+        let Some(server) = line.strip_prefix(b"nameserver") else { return false };
+        server.first().is_some_and(u8::is_ascii_whitespace) && server.trim_ascii().first().is_some_and(|byte| !b"#;".contains(byte))
+    })
+}
+
+/// A local resolver, as the C library assumes, then public ones. Android has no resolv.conf, so nothing there names a server.
+#[cfg(unix)]
+fn fallback_config() -> Config {
+    let [local, public @ ..] = FALLBACK_SERVERS.map(|address| SocketAddr::from((address, 53)));
+    info!("the system names no DNS server, asking a local one, then {} and {}", public[0].ip(), public[1].ip());
+    Config::new(local, public)
 }
 
 #[cfg(test)]
@@ -163,6 +195,28 @@ mod tests {
         let (answering, address) = server();
         let addresses = resolve_with(Config::new(silent_address, [address]), &answering, ResponseCode::NoError).unwrap();
         assert_eq!(addresses, [IpAddr::from([10, 0, 0, 1]), Ipv6Addr::LOCALHOST.into()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_file_that_names_a_server_is_used() {
+        let directory = std::env::temp_dir().join(format!("chorus_resolv_conf_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = directory.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let missing = directory.join("missing");
+        let empty = file("empty", "");
+        let nameless = file("nameless", "search lan\n# nameserver 9.9.9.9\nnameserver\nnameserver # none\n");
+        let termux = file("termux", "options ndots:1\nnameserver\t10.0.0.1\n");
+        let other = file("other", "nameserver 10.0.0.2\n");
+
+        let found = resolv_conf([missing.clone(), empty.clone(), nameless.clone(), termux.clone(), other]).unwrap();
+        assert_eq!(found, std::fs::read(termux).unwrap());
+        assert_eq!(resolv_conf([missing, empty, nameless]), None);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
