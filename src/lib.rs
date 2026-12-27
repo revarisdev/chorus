@@ -93,12 +93,24 @@ pub fn shutdown(world: &mut bevy_ecs::prelude::World) {
     console::shutdown();
 }
 
-/// Runs [`shutdown`] in `Last` of the update that writes an [`AppExit`], in every [`RunMode`].
+fn save_after_panic(world: &mut bevy_ecs::prelude::World) {
+    let _tag = tracing::info_span!("shutdown").entered();
+    if world.contains_resource::<level::DefaultLevel>() {
+        save::resume_saves(world);
+        if let Some(saved) = save::save_world(world, save::SaveMode::Blocking) {
+            warn!("saved {saved} chunks after a panic");
+        }
+    }
+    logger::flush();
+    console::shutdown();
+}
+
+/// Runs [`shutdown`] in `Last` of the update that writes an [`AppExit`], in every [`RunMode`], and saves when a panic ends [`RunMode::Loop`].
 pub struct ShutdownPlugin;
 
 impl Plugin for ShutdownPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(bevy_app::Last, save_on_exit);
+        app.insert_resource(app::PanicHandler(save_after_panic)).add_systems(bevy_app::Last, save_on_exit);
     }
 }
 
@@ -655,6 +667,47 @@ mod startup_tests {
         #[test]
         fn the_loop_runs_ticks_scheduler_tasks_and_pool_tasks_on_many_threads() {
             run_loop(4);
+        }
+
+        fn panic_in_update(failing: u32, name: &str, observe: impl FnOnce(&mut App)) {
+            use crate::level::{DefaultLevel, Level, levels, storage::LevelStorage};
+            use crate::registry::block_registry::BlockRegistry;
+
+            let directory = std::env::temp_dir().join(format!("chorus_panic_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            let mut app = app_with(1, RunMode::Loop);
+            let registry = BlockRegistry::new();
+            let (level, state) = Level::open(&directory, "test", 0, &registry, 1);
+            let level = app.world_mut().spawn((level, state)).id();
+            app.insert_resource(DefaultLevel(level)).add_plugins(ShutdownPlugin);
+            app.add_systems(bevy_app::Last, move |world: &mut World, mut updates: bevy_ecs::prelude::Local<u32>| {
+                levels::default_state_mut(world).time = 6000;
+                *updates += 1;
+                assert!(*updates < failing, "the tick failed");
+            });
+            observe(&mut app);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run())).expect_err("the panic goes on");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"the tick failed"));
+            let saved = LevelStorage::open(&directory, &registry, 1).unwrap().read_level_data().unwrap();
+            assert_eq!(saved.map(|data| data.state.time), (name == "saved").then_some(6000));
+            let _ = std::fs::remove_dir_all(directory);
+        }
+
+        #[test]
+        fn a_panic_in_the_loop_saves_the_level_and_goes_on() {
+            panic_in_update(2, "saved", |_| {});
+        }
+
+        #[test]
+        fn a_panic_in_the_first_update_saves_nothing() {
+            panic_in_update(1, "startup", |_| {});
+        }
+
+        #[test]
+        fn a_panic_while_saving_after_a_panic_is_dropped() {
+            panic_in_update(2, "unsaved", |app| {
+                app.add_observer(|_: bevy_ecs::prelude::On<save::LevelSaving>| panic!("the save failed"));
+            });
         }
 
         #[test]
