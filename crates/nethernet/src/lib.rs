@@ -1,5 +1,5 @@
 use bedrock::network::nethernet::IdentityStore;
-use bevy_app::{App, Plugin, PostUpdate, PreUpdate, Startup};
+use bevy_app::{App, AppExit, Last, Plugin, PostUpdate, PreUpdate, Startup};
 use bevy_ecs::change_detection::DetectChangesMut;
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
@@ -13,9 +13,10 @@ use chorus_network::session::{NetworkLoad, Session, SessionLatency};
 use chorus_network::transport::{DisconnectRequest, SendBatchRequest, SessionId};
 use chorus_network::{NetworkPlugin, NetworkState, NetworkSystems, RawPacketReceived, motd};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{error, info};
 
 const LAN_DISCOVERY_PORT: u16 = 7551;
@@ -23,6 +24,11 @@ const IDENTITY_PATH: &str = "nethernet.pem";
 const IDENTITY_RENEWAL: Duration = Duration::from_secs(12 * 60 * 60);
 const LAN: &str = "nethernet-lan";
 const HTTP: &str = "nethernet-http";
+/// How long a closed session stays on the wire, unless its client hangs up first. The transport can't tell what has arrived; this leaves room to send a lost packet again twice.
+const LINGER: Duration = Duration::from_secs(4);
+/// The same for the sessions of a server that stops: room to send a lost packet again once.
+const EXIT_LINGER: Duration = Duration::from_secs(2);
+const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
 
 struct NetherNetTask;
 
@@ -73,6 +79,55 @@ impl ConfigSection for NetherNetConfig {
 #[derive(Resource)]
 struct NetherIdentity(IdentityStore);
 
+/// Sessions the server has closed, and when each leaves the wire.
+#[derive(Resource, Default)]
+struct Closing(HashMap<SessionId, Instant>);
+
+#[derive(SystemParam)]
+struct Servers<'w> {
+    lan: Option<ResMut<'w, NetherServer>>,
+    http: Option<ResMut<'w, NetherHttpServer>>,
+}
+
+impl Servers<'_> {
+    fn update(&mut self) {
+        if let Some(lan) = &mut self.lan {
+            lan.update();
+        }
+        if let Some(http) = &mut self.http {
+            http.update();
+        }
+    }
+
+    fn next_timeout(&self) -> Option<Duration> {
+        let lan = self.lan.as_ref().and_then(|lan| lan.next_timeout());
+        let http = self.http.as_ref().and_then(|http| http.next_timeout());
+        lan.into_iter().chain(http).min()
+    }
+
+    fn send(&mut self, id: &SessionId, data: &[u8]) {
+        let Some(session) = nether_id(id) else { return };
+        let _ = match (id.transport, &mut self.lan, &mut self.http) {
+            (LAN, Some(lan), _) => lan.send(&session, data),
+            (HTTP, _, Some(http)) => http.send(&session, data),
+            _ => Ok(()),
+        };
+    }
+
+    fn disconnect(&mut self, id: &SessionId) {
+        let Some(session) = nether_id(id) else { return };
+        match (id.transport, &mut self.lan, &mut self.http) {
+            (LAN, Some(lan), _) => lan.disconnect(&session),
+            (HTTP, _, Some(http)) => http.disconnect(&session),
+            _ => {}
+        }
+    }
+
+    fn has_sessions(&self) -> bool {
+        self.lan.as_ref().is_some_and(|lan| lan.sessions().next().is_some()) || self.http.as_ref().is_some_and(|http| http.sessions().next().is_some())
+    }
+}
+
 impl Plugin for NetherNetPlugin {
     fn build(&self, app: &mut App) {
         Scheduler::register::<NetherNetTask, _>(app.world_mut(), Priority::Io, pump);
@@ -82,6 +137,7 @@ impl Plugin for NetherNetPlugin {
         }
 
         app.init_config::<NetherNetConfig>()
+            .init_resource::<Closing>()
             .add_plugins((NetherServerPlugin, NetherHttpServerPlugin))
             .add_systems(Startup, bind)
             .add_systems(
@@ -89,6 +145,7 @@ impl Plugin for NetherNetPlugin {
                 (accept, mark_connected, receive, update_latency, wake_pump).chain().after(NetherServerSet).after(NetherHttpServerSet),
             )
             .add_systems(PostUpdate, send.after(NetworkSystems::Flush))
+            .add_systems(Last, drain.in_set(NetworkSystems::Drain))
             .add_systems(Finish, renew_identity);
     }
 }
@@ -97,16 +154,9 @@ fn wake_pump(mut scheduler: ResMut<Scheduler>) {
     scheduler.wake::<NetherNetTask>();
 }
 
-fn pump(_budget: In<Budget>, lan: Option<ResMut<NetherServer>>, http: Option<ResMut<NetherHttpServer>>) -> Wake {
-    let lan = lan.and_then(|mut lan| {
-        lan.update();
-        lan.next_timeout()
-    });
-    let http = http.and_then(|mut http| {
-        http.update();
-        http.next_timeout()
-    });
-    lan.into_iter().chain(http).min().map_or(Wake::Done, Wake::after)
+fn pump(_budget: In<Budget>, mut servers: Servers) -> Wake {
+    servers.update();
+    servers.next_timeout().map_or(Wake::Done, Wake::after)
 }
 
 fn mark_connected(mut sessions: Query<&mut Session, Added<Session>>) {
@@ -184,6 +234,7 @@ struct Accept<'w, 's> {
     server: Res<'w, ServerConfig>,
     network: Res<'w, NetworkConfig>,
     state: ResMut<'w, NetworkState>,
+    closing: ResMut<'w, Closing>,
     commands: Commands<'w, 's>,
     sessions: Query<'w, 's, &'static mut Session>,
 }
@@ -193,22 +244,26 @@ fn accept(mut lan_events: MessageReader<NetherServerEvent>, mut http_events: Mes
         server,
         network,
         mut state,
+        mut closing,
         mut commands,
         mut sessions,
     } = accept;
     let options = |id: &SessionId| login_config(&server, &network, id);
 
-    for event in lan_events.read() {
-        match event {
-            NetherServerEvent::SessionConnected(id) => state.connect(&mut commands, session_id(LAN, id), &options, &network.limits),
-            NetherServerEvent::SessionDisconnected(id) => state.disconnect(&mut commands, &mut sessions, &session_id(LAN, id)),
-        }
-    }
-
-    for event in http_events.read() {
-        match event {
-            NetherHttpServerEvent::SessionConnected(id) => state.connect(&mut commands, session_id(HTTP, id), &options, &network.limits),
-            NetherHttpServerEvent::SessionDisconnected(id) => state.disconnect(&mut commands, &mut sessions, &session_id(HTTP, id)),
+    let lan_events = lan_events.read().map(|event| match event {
+        NetherServerEvent::SessionConnected(id) => (session_id(LAN, id), true),
+        NetherServerEvent::SessionDisconnected(id) => (session_id(LAN, id), false),
+    });
+    let http_events = http_events.read().map(|event| match event {
+        NetherHttpServerEvent::SessionConnected(id) => (session_id(HTTP, id), true),
+        NetherHttpServerEvent::SessionDisconnected(id) => (session_id(HTTP, id), false),
+    });
+    for (id, connected) in lan_events.chain(http_events) {
+        closing.0.remove(&id);
+        if connected {
+            state.connect(&mut commands, id, &options, &network.limits);
+        } else {
+            state.disconnect(&mut commands, &mut sessions, &id);
         }
     }
 }
@@ -251,41 +306,39 @@ fn receive(
     }
 }
 
-fn send(lan: Option<ResMut<NetherServer>>, http: Option<ResMut<NetherHttpServer>>, mut batches: MessageReader<SendBatchRequest>, mut disconnects: MessageReader<DisconnectRequest>) {
-    let (mut lan, mut http) = (lan, http);
-
+fn send(mut servers: Servers, mut closing: ResMut<Closing>, mut batches: MessageReader<SendBatchRequest>, mut disconnects: MessageReader<DisconnectRequest>, mut exits: MessageReader<AppExit>) {
     for message in batches.read() {
-        let Some(id) = nether_id(&message.id) else { continue };
-        match message.id.transport {
-            LAN => {
-                if let Some(server) = lan.as_mut() {
-                    let _ = server.send(&id, &message.batch.data);
-                }
-            }
-            HTTP => {
-                if let Some(server) = http.as_mut() {
-                    let _ = server.send(&id, &message.batch.data);
-                }
-            }
-            _ => {}
-        }
+        servers.send(&message.id, &message.batch.data);
     }
 
+    let now = Instant::now();
     for message in disconnects.read() {
-        let Some(id) = nether_id(&message.id) else { continue };
-        match message.id.transport {
-            LAN => {
-                if let Some(server) = lan.as_mut() {
-                    server.disconnect(&id);
-                }
-            }
-            HTTP => {
-                if let Some(server) = http.as_mut() {
-                    server.disconnect(&id);
-                }
-            }
-            _ => {}
+        if matches!(message.id.transport, LAN | HTTP) {
+            closing.0.entry(message.id.clone()).or_insert(now + LINGER);
         }
+    }
+    closing.0.retain(|id, close_at| {
+        let open = now < *close_at;
+        if !open {
+            servers.disconnect(id);
+        }
+        open
+    });
+
+    if exits.read().next().is_some() {
+        servers.update();
+    }
+}
+
+fn drain(mut exits: MessageReader<AppExit>, mut servers: Servers) {
+    if exits.read().next().is_none() {
+        return;
+    }
+    let deadline = Instant::now() + EXIT_LINGER;
+    servers.update();
+    while servers.has_sessions() && Instant::now() < deadline {
+        std::thread::sleep(DRAIN_INTERVAL);
+        servers.update();
     }
 }
 
@@ -363,5 +416,159 @@ signaler = \"both\"",
             "signaler = \"both\"
 "
         );
+    }
+
+    use chorus_network::session::Batch;
+
+    const REASON: &[u8] = b"the reason";
+    const NETWORK_ID: u64 = 1234;
+
+    enum Client {
+        Lan(Box<NetherClient>),
+        Http(Box<NetherHttpClient>),
+    }
+
+    impl Client {
+        fn update(&mut self) {
+            match self {
+                Self::Lan(client) => client.update(),
+                Self::Http(client) => client.update(),
+            }
+        }
+
+        fn recv(&mut self) -> Option<Box<[u8]>> {
+            self.update();
+            match self {
+                Self::Lan(client) => client.recv(),
+                Self::Http(client) => client.recv(),
+            }
+        }
+    }
+
+    fn until<T>(mut step: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(value) = step() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn servers(app: &mut App, work: impl FnOnce(&mut Servers) -> bool) -> bool {
+        let mut state = bevy_ecs::system::SystemState::<Servers>::new(app.world_mut());
+        work(&mut state.get_mut(app.world_mut()).unwrap())
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Closing>()
+            .add_message::<SendBatchRequest>()
+            .add_message::<DisconnectRequest>()
+            .add_systems(PostUpdate, send)
+            .add_systems(Last, drain);
+        app
+    }
+
+    fn connected(app: &mut App, mut client: Client) -> (Client, SessionId) {
+        until(|| {
+            client.update();
+            servers(app, |servers| {
+                servers.update();
+                servers.has_sessions()
+            })
+            .then_some(())
+        });
+        let world = app.world();
+        let lan = world.get_resource::<NetherServer>().and_then(|lan| lan.sessions().next()).map(|id| session_id(LAN, id));
+        let http = world.get_resource::<NetherHttpServer>().and_then(|http| http.sessions().next()).map(|id| session_id(HTTP, id));
+        (client, lan.or(http).unwrap())
+    }
+
+    fn over_http() -> (App, Client, SessionId) {
+        let mut app = app();
+        let mut server = NetherHttpServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), |config| config.token_trust = None).unwrap();
+        server.allow_unsigned_answers(true);
+        let mut client = NetherHttpClient::new();
+        client.connect("5678".to_owned(), format!("http://{}", server.local_addr().unwrap())).unwrap();
+        app.insert_resource(server);
+        let (client, id) = connected(&mut app, Client::Http(Box::new(client)));
+        (app, client, id)
+    }
+
+    fn over_lan() -> (App, Client, SessionId) {
+        let mut app = app();
+        let mut server = NetherServer::new(NETWORK_ID, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), |_| {}).unwrap();
+        server.set_server_data(ServerData::new("server".into(), "world".into()));
+        let address = server.local_addr().unwrap();
+        let mut client = NetherClient::new(5678, |config| {
+            config.broadcast_address = Some(address);
+            config.broadcast_interval = Duration::from_millis(20);
+        })
+        .unwrap();
+        until(|| {
+            server.update();
+            client.update();
+            client.discovered().contains_key(&NETWORK_ID).then_some(())
+        });
+        client.connect(NETWORK_ID).unwrap();
+        app.insert_resource(server);
+        let (client, id) = connected(&mut app, Client::Lan(Box::new(client)));
+        (app, client, id)
+    }
+
+    fn send_reason(app: &mut App, id: &SessionId) {
+        let batch = Batch {
+            data: REASON.to_vec(),
+            immediate: true,
+        };
+        app.world_mut().write_message(SendBatchRequest { id: id.clone(), batch });
+    }
+
+    fn assert_a_closed_session_gets_its_last_packets((mut app, mut client, id): (App, Client, SessionId)) {
+        send_reason(&mut app, &id);
+        app.world_mut().write_message(DisconnectRequest { id: id.clone() });
+        app.update();
+        let received = until(|| {
+            servers(&mut app, |servers| {
+                servers.update();
+                true
+            });
+            client.recv()
+        });
+        assert_eq!(&*received, REASON);
+
+        let close_at = app.world().resource::<Closing>().0[&id];
+        assert!(close_at <= Instant::now() + LINGER);
+        app.world_mut().resource_mut::<Closing>().0.insert(id, Instant::now());
+        app.update();
+        assert!(!servers(&mut app, |servers| servers.has_sessions()));
+        assert!(app.world().resource::<Closing>().0.is_empty());
+    }
+
+    #[test]
+    fn a_closed_http_session_gets_its_last_packets_and_then_leaves() {
+        assert_a_closed_session_gets_its_last_packets(over_http());
+    }
+
+    #[test]
+    fn a_closed_lan_session_gets_its_last_packets_and_then_leaves() {
+        assert_a_closed_session_gets_its_last_packets(over_lan());
+    }
+
+    fn assert_a_stopping_server_sends_its_last_packets((mut app, mut client, id): (App, Client, SessionId)) {
+        send_reason(&mut app, &id);
+        app.world_mut().write_message(AppExit::Success);
+        let started = Instant::now();
+        app.update();
+        assert!(started.elapsed() < EXIT_LINGER + Duration::from_secs(2));
+        assert_eq!(&*until(|| client.recv()), REASON);
+    }
+
+    #[test]
+    fn a_stopping_server_sends_its_last_packets_to_a_silent_client() {
+        assert_a_stopping_server_sends_its_last_packets(over_http());
+        assert_a_stopping_server_sends_its_last_packets(over_lan());
     }
 }
