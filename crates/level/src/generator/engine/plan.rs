@@ -65,7 +65,7 @@ impl<G: Generator> Engine<G> {
             reader,
         } = entry;
         if let Some(existing) = self.key_at(handle.phase, cell, hop) {
-            self.note_demand(existing, demand_rank);
+            self.note_demand(existing, demand_rank, order);
             if !self.lacks_mail_for(existing, reader) {
                 return;
             }
@@ -274,6 +274,7 @@ impl<G: Generator> Engine<G> {
     pub(super) fn attach_requests(&mut self, key: TaskKey, handle: PhaseHandle<G>, requests: Vec<Request<G>>) -> Result<usize, Arc<PhaseFailure>> {
         let cell = self.graph.tasks[key].cell;
         let demand_rank = self.rank_of(&self.graph.tasks[key]);
+        let order = self.graph.tasks[key].order;
         let mut widened = false;
         for request in &requests {
             let distance = (request.cell.x - cell.x).abs().max((request.cell.y - cell.y).abs());
@@ -288,12 +289,10 @@ impl<G: Generator> Engine<G> {
         }
         for request in requests {
             if self.key_at(request.handle.phase, request.cell, 0).is_none() {
-                let order = self.next_order;
-                self.next_order += 1;
                 self.insert_demanded(request.handle, request.cell, order, Some(demand_rank));
             }
             let Some(dependency_key) = self.key_at(request.handle.phase, request.cell, 0) else { continue };
-            self.note_demand(dependency_key, Some(demand_rank));
+            self.note_demand(dependency_key, Some(demand_rank), order);
             if dependency_key == key || self.reaches(dependency_key, key) {
                 let error = PhaseError::RequestCycle {
                     dependency: request.handle.name,

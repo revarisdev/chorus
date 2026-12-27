@@ -1,38 +1,31 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::generator::dimension::Generator;
+use crate::generator::footprint::Footprints;
 use crate::generator::phase::{PhaseHandle, PhaseId};
 
-pub(super) fn offsets_step(offsets: &[(i32, i32)]) -> f64 {
-    offsets.iter().map(|&(dx, dz)| ((dx * dx + dz * dz) as f64).sqrt()).fold(0.0, f64::max)
+/// How far from a chunk the cells of each phase lie that the chunk is made from.
+pub(super) fn phase_reach(footprints: &Footprints) -> FxHashMap<PhaseId, f64> {
+    let mut reach = FxHashMap::default();
+    for (&(phase, _), cells) in footprints {
+        let furthest = reach.entry(phase).or_insert(0.0);
+        *furthest = cells.iter().map(|&(dx, dz)| ((dx * dx + dz * dz) as f64).sqrt()).fold(*furthest, f64::max);
+    }
+    reach
 }
 
-pub(super) fn phase_shape<G: Generator>() -> (FxHashMap<PhaseId, f64>, FxHashMap<PhaseId, u32>) {
-    let mut reach = FxHashMap::default();
-    let mut hop_limits = FxHashMap::default();
-    let mut stack = vec![(PhaseHandle::of::<G::Terminal>(), 0.0)];
-    while let Some((handle, distance)) = stack.pop() {
-        let dependencies = (handle.dependencies)();
-        let hops = dependencies
-            .iter()
-            .filter(|dependency| dependency.handle.phase == handle.phase)
-            .map(|dependency| offsets_step(dependency.offsets) * dependency.max_hops.unwrap_or(0) as f64)
-            .fold(0.0, f64::max);
-        let hop_limit = dependencies
-            .iter()
-            .filter(|dependency| dependency.handle.phase == handle.phase)
-            .map(|dependency| dependency.max_hops.unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-        hop_limits.insert(handle.phase, hop_limit);
-        let distance = distance + hops;
-        if reach.get(&handle.phase).is_some_and(|&known| known >= distance) {
+pub(super) fn hop_limits<G: Generator>() -> FxHashMap<PhaseId, u32> {
+    let mut limits = FxHashMap::default();
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![PhaseHandle::of::<G::Terminal>()];
+    while let Some(handle) = stack.pop() {
+        if !seen.insert(handle.phase) {
             continue;
         }
-        reach.insert(handle.phase, distance);
-        for dependency in dependencies.iter().filter(|dependency| dependency.handle.phase != handle.phase) {
-            stack.push((dependency.handle, distance + offsets_step(dependency.offsets)));
-        }
+        let dependencies = (handle.dependencies)();
+        let own = dependencies.iter().filter(|dependency| dependency.handle.phase == handle.phase);
+        limits.insert(handle.phase, own.map(|dependency| dependency.max_hops.unwrap_or(0)).max().unwrap_or(0));
+        stack.extend(dependencies.iter().map(|dependency| dependency.handle));
     }
-    (reach, hop_limits)
+    limits
 }

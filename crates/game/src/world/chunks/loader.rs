@@ -162,6 +162,12 @@ impl LoaderRequests {
     }
 }
 
+/// Mixes the requests of every loader, so each gets its nearest chunks before any gets its far ones.
+fn nearest_first(mut wanted: Vec<(i32, (i32, i32))>) -> Vec<(i32, i32)> {
+    wanted.sort_by_key(|&(distance, _)| distance);
+    wanted.into_iter().map(|(_, chunk)| chunk).collect()
+}
+
 fn is_loaded(dimension: &Dimension, chunk: IVec2) -> bool {
     dimension.get_chunk(chunk.x, chunk.y).is_some()
 }
@@ -208,13 +214,14 @@ pub fn request_loader_chunks(mut dimensions: Query<(Entity, &mut Dimension, Opti
             let area = loader.loaded_area(ticks);
             focus.add(area);
             requests.plan(area, &dimension);
-            wanted.extend(requests.next(&dimension));
+            let center = area.center();
+            wanted.extend(requests.next(&dimension).into_iter().map(|chunk| ((IVec2::from(chunk) - center).length_squared(), chunk)));
         }
         if !focus.centers.is_empty() {
             dimension.set_focus(&focus.centers, focus.radius, focus.held());
         }
         if !wanted.is_empty() {
-            dimension.request_chunks(&wanted);
+            dimension.request_chunks(&nearest_first(wanted));
         }
     }
 }
@@ -325,6 +332,14 @@ mod tests {
         assert_eq!(focus.centers, vec![(2, 2), (9, 9)]);
         assert_eq!(focus.radius, 4);
         assert_eq!(focus.held(), ChunkArea::circle(IVec2::ZERO, 4).chunk_count() + 9);
+    }
+
+    #[test]
+    fn every_loader_gets_its_nearest_chunks_before_any_gets_its_far_ones() {
+        let here = [(0, (0, 0)), (1, (1, 0)), (4, (2, 0))];
+        let there = [(0, (90, 0)), (1, (91, 0)), (4, (92, 0))];
+        let ordered = nearest_first(here.into_iter().chain(there).collect());
+        assert_eq!(ordered, [(0, 0), (90, 0), (1, 0), (91, 0), (2, 0), (92, 0)]);
     }
 
     #[test]

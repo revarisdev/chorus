@@ -298,7 +298,7 @@ mod demand {
         }
     }
 
-    fn step<G: Generator>(graph: &mut Engine<G>, key: TaskKey) {
+    pub(super) fn step<G: Generator>(graph: &mut Engine<G>, key: TaskKey) {
         let Some((handle, cell, context)) = graph.start(key).expect("a task failed") else { return };
         let (outcome, pushes) = Engine::<G>::execute(handle, &graph.generator, cell, context);
         if outcome.is_ok() {
@@ -862,5 +862,102 @@ mod demand {
         assert_eq!(again, first, "a rebuilt demand produces the same values");
         assert!(runs(target) > before, "the evicted demand is rebuilt");
         assert!(graph.retained_count() <= cap);
+    }
+}
+
+mod nearest_first {
+    use super::*;
+    use crate::generator::phase::{Dependency, Phase, Request};
+    use std::collections::HashSet;
+
+    const FAR: IVec2 = IVec2::new(40, 0);
+    const BESIDE: &[(i32, i32)] = &[(-1, 0), (1, 0)];
+    const ACROSS: &[(i32, i32)] = &[(0, -1), (0, 1)];
+
+    struct DemandToy;
+
+    impl Generator for DemandToy {
+        type Terminal = Terminal;
+    }
+
+    struct Ground;
+
+    impl Phase<DemandToy> for Ground {
+        type Output = ();
+
+        fn run(_: &DemandToy, _: IVec2, _: &mut PhaseContext<DemandToy>) -> Result<(), PhaseError> {
+            Ok(())
+        }
+    }
+
+    struct Shape;
+
+    impl Phase<DemandToy> for Shape {
+        type Output = ();
+
+        fn dependencies() -> Vec<Dependency<DemandToy>> {
+            vec![Dependency::on::<Ground>(ACROSS)]
+        }
+
+        fn run(_: &DemandToy, _: IVec2, _: &mut PhaseContext<DemandToy>) -> Result<(), PhaseError> {
+            Ok(())
+        }
+    }
+
+    struct Terminal;
+
+    impl Phase<DemandToy> for Terminal {
+        type Output = Chunk;
+
+        fn dependencies() -> Vec<Dependency<DemandToy>> {
+            vec![Dependency::on::<Shape>(BESIDE)]
+        }
+
+        fn resolve(_: &DemandToy, cell: IVec2, _: &PhaseContext<DemandToy>) -> Vec<Request<DemandToy>> {
+            if cell == IVec2::ZERO { vec![Request::of::<Shape>(FAR)] } else { Vec::new() }
+        }
+
+        fn run(_: &DemandToy, cell: IVec2, _: &mut PhaseContext<DemandToy>) -> Result<Chunk, PhaseError> {
+            Ok(Chunk::new(cell.x, cell.y, -4, 24, 0, 1))
+        }
+    }
+
+    fn chunks_before_the_middle(players_everywhere: bool, far_is_waiting: bool) -> usize {
+        let mut cells: Vec<IVec2> = (-8..=8).flat_map(|x| (-8..=8).map(move |z| IVec2::new(x, z))).collect();
+        cells.sort_by_key(|cell| cell.length_squared());
+        let players = if players_everywhere { cells.len() } else { 1 };
+        let mut graph = Engine::new(DemandToy);
+        graph.set_focus(&cells[..players].iter().map(|cell| (cell.x, cell.y)).collect::<Vec<_>>(), 8);
+        if far_is_waiting {
+            graph.request_phase(PhaseHandle::of::<Shape>(), FAR);
+        }
+        for cell in cells {
+            graph.request(cell);
+        }
+        let mut finished: HashSet<IVec2> = HashSet::new();
+        while !finished.contains(&IVec2::ZERO) {
+            let key = graph.pop_ready().expect("the middle chunk never finished");
+            super::demand::step(&mut graph, key);
+            finished.extend(std::mem::take(&mut graph.finished).into_iter().map(|(cell, _)| cell));
+        }
+        finished.len() - 1
+    }
+
+    #[test]
+    fn a_far_cell_a_chunk_asks_for_is_made_in_the_place_of_that_chunk() {
+        assert_eq!(chunks_before_the_middle(true, false), 0);
+    }
+
+    #[test]
+    fn asking_for_a_waiting_cell_moves_up_the_cells_it_waits_for() {
+        assert_eq!(chunks_before_the_middle(false, true), 0);
+    }
+
+    #[test]
+    fn a_phase_reaches_as_far_as_the_furthest_cell_a_chunk_reads() {
+        let graph = Engine::new(DemandToy);
+        assert_eq!(graph.reach[&PhaseId::of::<Terminal>()], 0.0);
+        assert_eq!(graph.reach[&PhaseId::of::<Shape>()], 1.0);
+        assert_eq!(graph.reach[&PhaseId::of::<Ground>()], 2f64.sqrt(), "one step beside and one across");
     }
 }
