@@ -12,7 +12,7 @@ use crate::player::{PLAYER_EYE_HEIGHT, PendingTeleport};
 use crate::protocol::{BedrockProtocol, PacketReceived};
 use crate::server::ServerState;
 use crate::world::chunks::blob_cache::{ClientBlobCache, blob_id};
-use crate::world::chunks::{ChunkPayload, ChunkPipeline, ChunkSendTask, DimensionSwitched, SharedPayload, ViewChanged};
+use crate::world::chunks::{ChunkPayload, ChunkPipeline, ChunkSendTask, DimensionSwitched, SCAN_WINDOW, SharedPayload, ViewChanged};
 use bedrock::protocol::v662::packets::NetworkChunkPublisherUpdatePacket;
 use bedrock::protocol::v662::types::ActorRuntimeID;
 use bedrock::protocol::v662::types::BlockPos;
@@ -202,6 +202,12 @@ impl ChunkDelivery {
         }
         budget.saturating_sub(self.sent_this_tick)
     }
+
+    fn takes_a_share(&self, tick: i64, view: &ChunkView, dimension: Option<&Dimension>) -> bool {
+        let served = self.tick == tick && self.sent_this_tick > 0;
+        let ready = |dimension: &Dimension| view.pending.iter().take(SCAN_WINDOW).any(|&(x, z)| dimension.get_chunk(x, z).is_some());
+        served || !self.sub_chunk_requests.is_empty() || dimension.is_some_and(ready)
+    }
 }
 
 struct SubChunkRequest {
@@ -320,14 +326,14 @@ fn send_publisher_update<'a>(session: &mut Session, position: Vec3, radius: i32,
     ));
 }
 
-fn chunk_budget(load: NetworkLoad, active_players: usize) -> usize {
+fn chunk_budget(load: NetworkLoad, sharing: usize) -> usize {
     let budget = match load {
         NetworkLoad::Unrestricted => 40,
         NetworkLoad::Low => 20,
         NetworkLoad::Medium => 8,
         NetworkLoad::High => return 0,
     };
-    (budget / active_players.max(1)).max(1)
+    (budget / sharing.max(1)).max(1)
 }
 
 fn chunk_column(position: Vec3) -> (i32, i32) {
@@ -368,14 +374,17 @@ pub fn transmit_pending_chunks(
 ) -> Wake {
     pipeline.collect();
     let config = &network.chunks;
-    let active_players = players.iter().count();
+    let sharing = players
+        .iter()
+        .filter(|(_, _, view, _, delivery, _)| delivery.takes_a_share(server.tick(), view, level.dimension(view.dimension)))
+        .count();
 
     for (mut session, transform, mut view, cache, mut delivery, state) in players.iter_mut() {
         let Some(dimension) = level.dimension(view.dimension) else {
             continue;
         };
         let mut cache = cache.filter(|_| config.cache);
-        let budget = delivery.left_this_tick(server.tick(), chunk_budget(session.network_load(), active_players));
+        let budget = delivery.left_this_tick(server.tick(), chunk_budget(session.network_load(), sharing));
 
         order_sub_chunk_requests(&mut delivery.sub_chunk_requests, &view, chunk_column(transform.position));
         let dimension_entity = level.entity(view.dimension);
@@ -737,6 +746,54 @@ mod tests {
         assert_eq!(chunk_budget(NetworkLoad::High, 100), 0);
     }
 
+    fn chunks_sent_in_one_tick(pending: &[&[(i32, i32)]], loaded: &[(i32, i32)]) -> Vec<usize> {
+        use bevy_ecs::system::RunSystemOnce;
+        bevy_tasks::AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
+        let (mut app, _) = joining_app();
+        let world = app.world_mut();
+        world.init_resource::<NetworkConfig>();
+        world.insert_resource(ChunkPipeline::new(build_payload));
+        for mut dimension in world.query::<&mut Dimension>().iter_mut(world) {
+            for &(x, z) in loaded {
+                dimension.insert_chunk(x, z, Arc::new(Chunk::new(x, z, -4, 24, 0, 1)));
+            }
+        }
+        let players: Vec<Entity> = pending
+            .iter()
+            .map(|pending| {
+                let view = ChunkView {
+                    dimension: ALTERNATING,
+                    radius: 8,
+                    pending: pending.iter().copied().collect(),
+                    ..ChunkView::default()
+                };
+                world.spawn((session(), Transform::at(Vec3::ZERO), view, ChunkDelivery::default(), ClientWorldState::default())).id()
+            })
+            .collect();
+        loop {
+            let building = world.resource::<ChunkPipeline>().is_building();
+            world.run_system_once_with(transmit_pending_chunks, Budget::until(std::time::Instant::now())).unwrap();
+            let pipeline = world.resource::<ChunkPipeline>();
+            if !building && pipeline.has_ready() && !pipeline.is_building() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        world.run_system_once_with(transmit_pending_chunks, Budget::until(std::time::Instant::now())).unwrap();
+        players.iter().map(|&player| world.get::<ChunkView>(player).unwrap().sent.len()).collect()
+    }
+
+    #[test]
+    fn players_who_need_no_chunks_take_nothing_from_the_budget() {
+        let row: Vec<(i32, i32)> = (0..60).map(|x| (x, 0)).collect();
+        let far: Vec<(i32, i32)> = (0..60).map(|x| (x, 500)).collect();
+        let mut pending: Vec<&[(i32, i32)]> = vec![&[]; 9];
+        pending.push(&row);
+        assert_eq!(chunks_sent_in_one_tick(&pending, &row)[9], 40, "nine players already have their chunks");
+        assert_eq!(chunks_sent_in_one_tick(&[&row, &far], &row), [40, 0], "the second player's chunks are not generated yet");
+        assert_eq!(chunks_sent_in_one_tick(&[&row, &row], &row), [20, 20]);
+    }
+
     #[test]
     fn the_budget_is_spent_once_per_tick() {
         let mut delivery = ChunkDelivery::default();
@@ -783,6 +840,23 @@ mod tests {
         app.world_mut().run_system_once(send_dimension_switches).unwrap();
     }
 
+    fn session() -> Session {
+        Session::new(
+            Entity::PLACEHOLDER,
+            crate::network::transport::SessionId {
+                transport: "test",
+                key: Arc::from("switching"),
+                encryption: false,
+            },
+            crate::network::session::login::LoginConfig {
+                options: bedrock::network::login::LoginOptions::default(),
+                settings: bedrock::network::login::NetworkSettings::default(),
+                encryption: false,
+            },
+            &crate::core::config::NetworkLimitsConfig::default(),
+        )
+    }
+
     fn joining_app() -> (bevy_app::App, Entity) {
         let mut app = bevy_app::App::new();
         let mut blocks = crate::block::block_registry::BlockRegistry::new();
@@ -809,23 +883,14 @@ mod tests {
             .insert_resource(blocks)
             .add_message::<DimensionSwitched>()
             .add_message::<crate::network::session::state::SessionStateChanged>();
-        let session = Session::new(
-            Entity::PLACEHOLDER,
-            crate::network::transport::SessionId {
-                transport: "test",
-                key: Arc::from("switching"),
-                encryption: false,
-            },
-            crate::network::session::login::LoginConfig {
-                options: bedrock::network::login::LoginOptions::default(),
-                settings: bedrock::network::login::NetworkSettings::default(),
-                encryption: false,
-            },
-            &crate::core::config::NetworkLimitsConfig::default(),
-        );
         let player = app
             .world_mut()
-            .spawn((session, ActorId { unique_id: 1, runtime_id: 1 }, Transform::at(Vec3::new(8.0, 65.62, 8.0)), ClientWorldState::default()))
+            .spawn((
+                session(),
+                ActorId { unique_id: 1, runtime_id: 1 },
+                Transform::at(Vec3::new(8.0, 65.62, 8.0)),
+                ClientWorldState::default(),
+            ))
             .id();
         (app, player)
     }
