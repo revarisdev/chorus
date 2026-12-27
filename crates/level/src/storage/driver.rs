@@ -253,6 +253,7 @@ pub(super) struct Driver {
     folder: Option<PathBuf>,
     reopen: Reopen,
     failure: Option<Failure>,
+    closing: bool,
     held_level_data: Option<LevelData>,
     codec: Arc<ChunkCodec>,
     queued_writes: Arc<AtomicUsize>,
@@ -312,6 +313,7 @@ impl Drop for Driver {
                 _ => {}
             }
         }
+        self.closing = true;
         self.release_held();
         self.wait_for_writes();
         self.recover_blocking();
@@ -343,6 +345,7 @@ impl Driver {
             path,
             reopen,
             failure: None,
+            closing: false,
             held_level_data: None,
             codec,
             queued_writes,
@@ -603,8 +606,10 @@ impl Driver {
             return;
         }
         failure.next_try = Instant::now() + RECOVERY_INTERVAL;
-        // A database that refuses writes still answers reads, one that fails to open does not.
-        if let Some(Err(err)) = self.folder.as_deref().map(check_space) {
+        // A database that refuses writes still answers reads, one that fails to open does not. Nothing is read anymore while closing.
+        if !self.closing
+            && let Some(Err(err)) = self.folder.as_deref().map(check_space)
+        {
             failure.error = err.to_string();
             return;
         }
@@ -1108,6 +1113,7 @@ impl Driver {
     }
 
     pub(super) fn close(&mut self) -> StorageResult<()> {
+        self.closing = true;
         let flushed = self.flush_blocking();
         let ticket = self.store.db.close();
         let closed = self.wait(ticket);

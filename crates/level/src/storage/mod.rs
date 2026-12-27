@@ -777,6 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn closing_writes_what_is_left_without_asking_for_spare_space() {
+        let registry = registry();
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let files = disk.clone();
+        let reopen = Box::new(move || LevelDb::open_with(files.clone(), options(4)).map_err(database_error));
+        let missing = std::env::temp_dir().join("chorus-level-test-no-spare-space");
+        let mut storage = LevelStorage::with_database(reopen().unwrap(), missing, false, reopen, &registry).unwrap();
+        disk.set_full(true);
+        storage.save_chunk(DimensionType::Overworld, &stone_chunk(&registry, 0), 0).unwrap();
+        assert!(storage.flush_blocking().is_err());
+
+        disk.set_full(false);
+        assert!(storage.flush_blocking().is_err(), "the test file can't be written");
+        storage.close().unwrap();
+        assert!(stone_at(&mut on_full_disk(&disk), 0));
+    }
+
+    #[test]
     fn a_chunk_load_waits_while_the_database_cannot_be_opened_again() {
         let registry = registry();
         let overworld = DimensionType::Overworld;
