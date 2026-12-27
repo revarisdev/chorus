@@ -22,9 +22,35 @@ pub type LoadActor = fn(&mut World, &nbtx::Value, DimensionId) -> Option<Entity>
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ActorIdentifier(pub &'static str);
 
-/// The id an actor is stored under, which is not its unique id in worlds from other servers.
-#[derive(Component, Clone, Copy, Debug)]
-struct StoredId(i64);
+/// Tags that describe the moment an actor was saved and would be wrong by the next save.
+const MOMENTARY_TAGS: [&str; 7] = ["Air", "AttackTime", "DeathTime", "FallDistance", "Fire", "HurtTime", "PortalCooldown"];
+
+/// What an actor was loaded from. The id is not its unique id in worlds from other servers,
+/// and `extra` holds the tags its kind doesn't save itself.
+#[derive(Component, Clone, Debug)]
+struct StoredActor {
+    id: i64,
+    extra: nbtx::Compound,
+}
+
+impl StoredActor {
+    fn new(id: i64, stored: nbtx::Value, saved: Option<nbtx::Value>) -> Self {
+        let (nbtx::Value::Compound(mut extra), Some(nbtx::Value::Compound(saved))) = (stored, saved) else {
+            return Self { id, extra: nbtx::Compound::new() };
+        };
+        extra.retain(|key, _| !saved.contains_key(key) && !MOMENTARY_TAGS.iter().any(|tag| key == tag));
+        Self { id, extra }
+    }
+
+    fn complete(&self, saved: &mut nbtx::Value) {
+        let nbtx::Value::Compound(saved) = saved else { return };
+        for (key, value) in &self.extra {
+            if !saved.contains_key(key) {
+                saved.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
 
 /// The actors stored in a chunk. The dormant ones have no entity, so what is stored of them stays untouched.
 #[derive(Default)]
@@ -213,9 +239,9 @@ fn spawn_loaded_actors(world: &mut World) {
         return;
     }
     let mut live: HashSet<i64> = world
-        .query_filtered::<(&ActorId, Option<&StoredId>), Without<Despawn>>()
+        .query_filtered::<(&ActorId, Option<&StoredActor>), Without<Despawn>>()
         .iter(world)
-        .map(|(actor, stored)| stored.map_or(actor.unique_id, |stored| stored.0))
+        .map(|(actor, stored)| stored.map_or(actor.unique_id, |stored| stored.id))
         .collect();
     for (dimension, x, z, loaded) in replies {
         let dimension_id = DimensionId(dimension.id());
@@ -246,12 +272,13 @@ fn spawn_loaded_actors(world: &mut World) {
         };
         for (id, nbt) in stored.ids.into_iter().zip(stored.entities) {
             if !live.contains(&id) {
-                let load = identifier(&nbt).and_then(|identifier| world.resource::<ActorRegistry>().get(identifier.as_str()).map(|kind| kind.load));
-                let Some(entity) = load.and_then(|load| load(world, &nbt, dimension_id)) else {
+                let kind = identifier(&nbt).and_then(|identifier| world.resource::<ActorRegistry>().get(identifier.as_str()).copied());
+                let Some((kind, entity)) = kind.and_then(|kind| Some((kind, (kind.load)(world, &nbt, dimension_id)?))) else {
                     list.dormant.push(id);
                     continue;
                 };
-                world.entity_mut(entity).insert(StoredId(id));
+                let actor = StoredActor::new(id, nbt, (kind.save)(world, entity));
+                world.entity_mut(entity).insert(actor);
                 live.insert(id);
             }
             list.live.push(id);
@@ -300,7 +327,7 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
         .iter(world)
         .filter_map(|(entity, kind, actor, transform, dimension)| {
             let chunk = (*dimension, (transform.position.x.floor() as i32) >> 4, (transform.position.z.floor() as i32) >> 4);
-            let id = world.get::<StoredId>(entity).map_or(actor.unique_id, |stored| stored.0);
+            let id = world.get::<StoredActor>(entity).map_or(actor.unique_id, |stored| stored.id);
             (selected(&chunk) || listed.contains(&id)).then_some((entity, kind.0, id, chunk))
         })
         .collect();
@@ -313,7 +340,10 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
             continue;
         }
         let save = world.resource::<ActorRegistry>().get(kind).map(|kind| kind.save);
-        let Some(nbt) = save.and_then(|save| save(world, entity)) else { continue };
+        let Some(mut nbt) = save.and_then(|save| save(world, entity)) else { continue };
+        if let Some(actor) = world.get::<StoredActor>(entity) {
+            actor.complete(&mut nbt);
+        }
         let written = batch.put(id, &nbt).inspect_err(|err| error!("failed to save a {kind}: {err}")).is_ok();
         homes.insert(id, (written && !unread.contains(&chunk)).then_some(chunk));
     }
@@ -683,6 +713,27 @@ mod tests {
         save_all_actors(&mut world);
 
         assert_eq!(stored(&mut world, 1, -1), [cow]);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_actor_keeps_the_tags_its_kind_does_not_save() {
+        let (mut world, directory) = world_with_level("extra_tags");
+        let nbtx::Value::Compound(mut tag) = stored_tag("test:mob", 7) else { unreachable!() };
+        tag.insert("Fire".into(), nbtx::Value::Short(80));
+        store(&world, 1, -1, &[(7, nbtx::Value::Compound(tag))]);
+        load_actors(&mut world);
+        let mob = world.query_filtered::<Entity, With<ActorId>>().single(&world).unwrap();
+        world.get_mut::<Transform>(mob).unwrap().position.x = 21.5;
+
+        unload(&mut world, 1, -1);
+
+        let saved = stored(&mut world, 1, -1);
+        let nbtx::Value::Compound(saved) = &saved[0] else { unreachable!() };
+        assert_eq!(saved.get("CustomName".as_bytes()), Some(&nbtx::Value::String("Bessie".into())));
+        assert_eq!(saved.get("Pos".as_bytes()), Some(&nbtx::Value::List(nbtx::ValueList::Float(vec![21.5, 64.0, -3.25]))));
+        assert!(!saved.contains_key("Fire".as_bytes()));
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
