@@ -341,7 +341,7 @@ impl LevelStorage {
 
     pub fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
         let values = self.driver.get_many(chunk_keys(dimension.id(), x, z, definition))?;
-        self.codec.decode_chunk(definition, x, z, values)
+        self.codec.decode_chunk(definition, x, z, &values)
     }
 
     pub fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
