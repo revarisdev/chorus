@@ -147,6 +147,29 @@ impl Default for LogConfig {
 
 impl ConfigSection for LogConfig {
     const NAME: &'static str = "log";
+
+    fn validate(&self) -> Result<(), String> {
+        let level = &self.level;
+        EnvFilter::builder().parse(level).map_err(|err| format!("level {level:?} is not a log filter: {err}"))?;
+        let filters = || level.split(',').map(str::trim).filter(|filter| !filter.is_empty());
+        if filters().any(is_level) {
+            return Ok(());
+        }
+        match filters().find(|filter| !filter.contains(['=', '[']) && !names_module(filter)) {
+            Some(word) => Err(format!(
+                "level {word:?} is not one of off, error, warn, info, debug, trace. To log a single module, write \"{word}=trace\""
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+fn is_level(filter: &str) -> bool {
+    filter.parse::<LevelFilter>().is_ok()
+}
+
+fn names_module(filter: &str) -> bool {
+    filter.starts_with("chorus") || filter.contains(['_', ':'])
 }
 
 pub fn setup_logger(log: Res<LogConfig>) {
@@ -279,6 +302,40 @@ pub fn capture_layer(app: &mut bevy_app::App) -> Option<Box<dyn Layer<Registry> 
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn with_level(level: &str) -> LogConfig {
+        LogConfig {
+            level: level.to_owned(),
+            to_file: false,
+            ..LogConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_misspelled_level_is_refused() {
+        for level in ["loud", "inof,chorus_level=debug", "chorus_level=loud"] {
+            let message = with_level(level).validate().expect_err(level);
+            assert!(message.starts_with("level "), "{message}");
+        }
+    }
+
+    #[test]
+    fn levels_and_module_filters_are_accepted() {
+        for level in [
+            "",
+            "info",
+            "WARN",
+            "off",
+            "3",
+            "chorus_level=debug,info",
+            "chorus_level=debug, info",
+            "chorus_level",
+            "hyper,info",
+            "chorus_game[tick]=trace,warn",
+        ] {
+            assert_eq!(with_level(level).validate(), Ok(()), "{level}");
+        }
+    }
 
     fn burst_line(index: usize) -> String {
         format!(
