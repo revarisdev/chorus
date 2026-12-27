@@ -266,6 +266,8 @@ fn spawn_loaded_actors(world: &mut World) {
             }
             continue;
         }
+        // Unread until every actor is spawned, so a save after a panic in here leaves the chunk alone.
+        world.resource_mut::<ActorLoads>().pending.insert(chunk);
         let mut list = StoredList {
             live: Vec::new(),
             dormant: stored.unreadable,
@@ -284,6 +286,7 @@ fn spawn_loaded_actors(world: &mut World) {
             list.live.push(id);
         }
         world.resource_mut::<StoredActorChunks>().0.insert(chunk, list);
+        world.resource_mut::<ActorLoads>().pending.remove(&chunk);
     }
 }
 
@@ -713,6 +716,23 @@ mod tests {
         save_all_actors(&mut world);
 
         assert_eq!(stored(&mut world, 1, -1), [cow]);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_save_after_a_panic_while_loading_a_chunk_leaves_its_actors_stored() {
+        let (mut world, directory) = world_with_level("load_panic");
+        world
+            .resource_mut::<ActorRegistry>()
+            .register(ActorKind::new("test:broken", 0.9, 0.9).storage(|_, _| None, |_, _, _| panic!("broken actor")));
+        store(&world, 1, -1, &[(7, stored_tag("test:mob", 7)), (8, stored_tag("test:broken", 8)), (9, stored_tag("test:mob", 9))]);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_actors(&mut world)));
+        assert!(outcome.is_err());
+
+        save_all_actors(&mut world);
+
+        assert_eq!(stored(&mut world, 1, -1).len(), 3);
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
