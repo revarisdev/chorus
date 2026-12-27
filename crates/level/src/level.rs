@@ -9,8 +9,8 @@ use chorus_block::block_registry::BlockRegistry;
 use chorus_block::hash::HashUtils;
 use chorus_core::config::ChunkSaving;
 
-use bevy_ecs::prelude::{Component, Query};
-use bevy_ecs::system::{In, ResMut};
+use bevy_ecs::prelude::{Component, Mut, Query};
+use bevy_ecs::system::{In, Local, ResMut};
 
 use chorus_core::schedule::{Budget, Scheduler, Wake};
 use glam::IVec3;
@@ -300,12 +300,20 @@ impl Level {
         if pending { Wake::Now } else { Wake::Done }
     }
 
-    pub fn poll_generation(_budget: In<Budget>, mut dimensions: Query<&mut Dimension>, mut scheduler: ResMut<Scheduler>) -> Wake {
+    /// Polls the dimensions until the budget is spent, at least one, and starts with the next one the time after.
+    pub fn poll_generation(budget: In<Budget>, mut dimensions: Query<&mut Dimension>, mut scheduler: ResMut<Scheduler>, mut polled: Local<usize>) -> Wake {
         scheduler.wake::<ReleaseGenerationTask>();
         scheduler.wake::<LightTask>();
         let mut progressed = false;
         let mut pending = false;
-        for mut dimension in &mut dimensions {
+        let mut dimensions: Vec<Mut<Dimension>> = dimensions.iter_mut().collect();
+        let first = *polled % dimensions.len().max(1);
+        dimensions.rotate_left(first);
+        for (index, dimension) in dimensions.iter_mut().enumerate() {
+            if index > 0 && budget.is_exhausted() {
+                *polled = first + index;
+                return Wake::Now;
+            }
             progressed |= !dimension.tick().is_empty();
             pending |= dimension.has_pending_generation();
         }
