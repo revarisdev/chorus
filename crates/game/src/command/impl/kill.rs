@@ -1,12 +1,16 @@
 use crate::command::command_definition::CommandDefinition;
 use crate::command::parameter::{ArgumentType, CommandParameter};
 use crate::command::targets;
-use crate::player::health::{DamageIds, DamageRequest, DamageSource, Dead};
+use crate::player::health::{DamageIds, DamageRequest, DamageSource, Dead, Health};
 use bevy_ecs::entity::Entity;
 use chorus_core::permission::PermissionLevel;
 
-pub const KILL_COMMAND: CommandDefinition = CommandDefinition::new("kill", "Kills you or another player", |context, args| {
-    let selected = targets::players(context, args.string("target").unwrap_or("@s"))?;
+pub const KILL_COMMAND: CommandDefinition = CommandDefinition::new("kill", "Kills players and mobs", |context, args| {
+    let mut selected = targets::entities(context, args.string("target").unwrap_or("@s"))?;
+    selected.retain(|entity| context.world().get::<Health>(*entity).is_some());
+    if selected.is_empty() {
+        return Err(targets::NO_TARGETS.into());
+    }
     let living: Vec<Entity> = selected.iter().copied().filter(|entity| context.world().get::<Dead>(*entity).is_none()).collect();
     if living.is_empty() {
         return Err(format!("{} is already dead.", targets::names(context, &selected)).into());
