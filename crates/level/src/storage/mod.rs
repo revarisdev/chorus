@@ -85,6 +85,31 @@ pub struct StoredActors {
     pub entities: Vec<nbtx::Value>,
 }
 
+/// Actor records and the lists of the chunks they are in, written together or not at all.
+#[derive(Default)]
+pub struct ActorBatch(WriteBatch);
+
+impl ActorBatch {
+    pub fn put(&mut self, id: i64, nbt: &nbtx::Value) -> StorageResult<()> {
+        self.0.put(actor_key(&id.to_le_bytes()), &nbtx::to_le_bytes(nbt)?);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: i64) {
+        self.0.delete(actor_key(&id.to_le_bytes()));
+    }
+
+    pub fn list(&mut self, dimension: DimensionType, x: i32, z: i32, ids: impl IntoIterator<Item = i64>) {
+        let ids: Vec<u8> = ids.into_iter().flat_map(i64::to_le_bytes).collect();
+        let key = digp_key(dimension.id(), x, z);
+        if ids.is_empty() {
+            self.0.delete(key);
+        } else {
+            self.0.put(key, &ids);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoldState {
     Released,
@@ -137,24 +162,22 @@ impl StorageHandle {
     }
 
     pub fn save_entities(&self, dimension: DimensionType, x: i32, z: i32, entities: &[(i64, nbtx::Value)], saved_elsewhere: &HashSet<i64>, previous_ids: &[i64]) -> StorageResult<()> {
-        let digp = digp_key(dimension.id(), x, z);
-        let mut batch = WriteBatch::new();
+        let mut batch = ActorBatch::default();
         for old_id in previous_ids {
             if !entities.iter().any(|(id, _)| id == old_id) && !saved_elsewhere.contains(old_id) {
-                batch.delete(actor_key(&old_id.to_le_bytes()));
+                batch.delete(*old_id);
             }
         }
         for (id, nbt) in entities {
-            batch.put(actor_key(&id.to_le_bytes()), &nbtx::to_le_bytes(nbt)?);
+            batch.put(*id, nbt)?;
         }
-        if entities.is_empty() {
-            batch.delete(&digp);
-        } else {
-            let ids: Vec<u8> = entities.iter().flat_map(|(id, _)| id.to_le_bytes()).collect();
-            batch.put(&digp, &ids);
-        }
-        self.write(batch);
+        batch.list(dimension, x, z, entities.iter().map(|(id, _)| *id));
+        self.save_actors(batch);
         Ok(())
+    }
+
+    pub fn save_actors(&self, batch: ActorBatch) {
+        self.write(batch.0);
     }
 
     pub fn save_player(&self, uuid: &str, data: &PlayerData) -> StorageResult<()> {

@@ -10,7 +10,7 @@ use crate::player::health::Dead;
 use bevy_ecs::prelude::{Component, Entity, IntoScheduleConfigs, Local, QueryState, Res, Resource, Without, World};
 use bevy_ecs::schedule::ScheduleConfigs;
 use bevy_ecs::system::ScheduleSystem;
-use chorus_level::storage::EntitiesResult;
+use chorus_level::storage::{ActorBatch, EntitiesResult};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -177,6 +177,10 @@ pub fn load_chunk_actors(world: &mut World) {
 
 fn spawn_loaded_actors(world: &mut World) {
     let replies: Vec<EntitiesResult> = world.resource::<ActorLoads>().replies.try_iter().collect();
+    if replies.is_empty() {
+        return;
+    }
+    let mut live: HashSet<i64> = world.query_filtered::<&ActorId, Without<Despawn>>().iter(world).map(|actor| actor.unique_id).collect();
     for (dimension, x, z, loaded) in replies {
         let dimension_id = DimensionId(dimension.id());
         let chunk = (dimension_id, x, z);
@@ -196,13 +200,14 @@ fn spawn_loaded_actors(world: &mut World) {
             world.resource_mut::<ActorLoadQueue>().push(chunk);
             continue;
         }
+        let new: Vec<bool> = stored.ids.iter().map(|id| live.insert(*id)).collect();
         if !stored.ids.is_empty() {
             world.resource_mut::<StoredActorChunks>().0.entry(chunk).or_insert(stored.ids);
         }
-        for nbt in stored.entities {
-            let load = identifier(&nbt).and_then(|identifier| world.resource::<ActorRegistry>().get(identifier.as_str()).map(|kind| kind.load));
+        for (nbt, _) in stored.entities.iter().zip(new).filter(|(_, new)| *new) {
+            let load = identifier(nbt).and_then(|identifier| world.resource::<ActorRegistry>().get(identifier.as_str()).map(|kind| kind.load));
             if let Some(load) = load {
-                load(world, &nbt, dimension_id);
+                load(world, nbt, dimension_id);
             }
         }
     }
@@ -255,59 +260,67 @@ fn save_actors(world: &mut World, scan: &mut ActorScan, only: Option<&HashSet<Ac
     }
     let selected = |chunk: &ActorChunk| only.is_none_or(|only| only.contains(chunk)) && !blocked.contains(chunk);
 
+    let mut stored = std::mem::take(&mut world.resource_mut::<StoredActorChunks>().0);
+    let listed: HashSet<i64> = stored.iter().filter(|(chunk, _)| selected(chunk)).flat_map(|(_, ids)| ids).copied().collect();
     let actors: Vec<SavedActor> = scan
         .iter(world)
         .filter_map(|(entity, kind, actor, transform, dimension)| {
             let chunk = (*dimension, (transform.position.x.floor() as i32) >> 4, (transform.position.z.floor() as i32) >> 4);
-            selected(&chunk).then_some((entity, kind.0, actor.unique_id, chunk))
+            (selected(&chunk) || listed.contains(&actor.unique_id)).then_some((entity, kind.0, actor.unique_id, chunk))
         })
         .collect();
 
-    let mut chunks: HashMap<ActorChunk, Vec<(i64, nbtx::Value)>> = HashMap::new();
-    for &(entity, kind, unique_id, chunk) in &actors {
-        if world.get::<Dead>(entity).is_some() {
+    let mut batch = ActorBatch::default();
+    // None keeps an actor on the list it is on, for when the list of its own chunk isn't known yet.
+    let mut homes: HashMap<i64, Option<ActorChunk>> = HashMap::new();
+    for &(entity, kind, id, chunk) in &actors {
+        if world.get::<Dead>(entity).is_some() || DimensionType::from_id(chunk.0.0).is_none() {
             continue;
         }
         let save = world.resource::<ActorRegistry>().get(kind).map(|kind| kind.save);
-        if let Some(nbt) = save.and_then(|save| save(world, entity)) {
-            chunks.entry(chunk).or_default().push((unique_id, nbt));
-        }
-    }
-    let emptied: Vec<ActorChunk> = world
-        .resource::<StoredActorChunks>()
-        .0
-        .keys()
-        .filter(|chunk| !chunks.contains_key(chunk) && selected(chunk))
-        .copied()
-        .collect();
-    for chunk in emptied {
-        chunks.entry(chunk).or_default();
+        let Some(nbt) = save.and_then(|save| save(world, entity)) else { continue };
+        let written = batch.put(id, &nbt).inspect_err(|err| error!("failed to save a {kind}: {err}")).is_ok();
+        let known = !world.resource::<ActorLoads>().pending.contains(&chunk);
+        homes.insert(id, (written && known).then_some(chunk));
     }
 
-    let saved_ids: HashSet<i64> = chunks.values().flatten().map(|(id, _)| *id).collect();
-    for (chunk, ids) in &mut world.resource_mut::<StoredActorChunks>().0 {
-        if !chunks.contains_key(chunk) {
-            ids.retain(|id| !saved_ids.contains(id));
-        }
-    }
-    for (chunk @ (dimension, x, z), entities) in &chunks {
-        let Some(dimension_type) = DimensionType::from_id(dimension.0) else { continue };
-        let stored = &mut world.resource_mut::<StoredActorChunks>().0;
-        let previous = stored.remove(chunk).unwrap_or_default();
-        if let Err(err) = storage.save_entities(dimension_type, *x, *z, entities, &saved_ids, &previous) {
-            error!("failed to save the actors of chunk ({x}, {z}) in {}: {err}", dimension_type.name());
-            if !previous.is_empty() && !despawn {
-                stored.insert(*chunk, previous);
+    let mut changed: HashSet<ActorChunk> = homes.values().flatten().copied().collect();
+    for (chunk, ids) in &mut stored {
+        let before = ids.len();
+        ids.retain(|id| match homes.get(id) {
+            Some(home) => home.is_none_or(|home| home == *chunk),
+            None if selected(chunk) => {
+                batch.delete(*id);
+                false
             }
-            continue;
-        }
-        if !entities.is_empty() && !despawn {
-            stored.insert(*chunk, entities.iter().map(|(id, _)| *id).collect());
+            None => true,
+        });
+        if ids.len() != before {
+            changed.insert(*chunk);
         }
     }
+    for (id, home) in homes {
+        if let Some(chunk) = home {
+            let ids = stored.entry(chunk).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    for chunk @ (dimension, x, z) in changed {
+        if let Some(dimension) = DimensionType::from_id(dimension.0) {
+            batch.list(dimension, x, z, stored[&chunk].iter().copied());
+        }
+    }
+    storage.save_actors(batch);
+
+    stored.retain(|chunk, ids| !ids.is_empty() && !(despawn && selected(chunk)));
+    world.resource_mut::<StoredActorChunks>().0 = stored;
     if despawn {
-        for (entity, ..) in actors {
-            world.entity_mut(entity).insert(Despawn);
+        for (entity, .., chunk) in actors {
+            if selected(&chunk) {
+                world.entity_mut(entity).insert(Despawn);
+            }
         }
     }
 }
@@ -525,6 +538,68 @@ mod tests {
         unload(&mut world, 1, -1);
 
         assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (0, 1));
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_actor_that_crossed_a_border_stays_stored_when_its_old_chunk_unloads_first() {
+        let (mut world, directory) = world_with_level("old_first");
+        let mob = pig(&mut world, 7);
+        pig(&mut world, 8);
+        load(&mut world, 2, -1);
+        save_all_actors(&mut world);
+        world.get_mut::<Transform>(mob).unwrap().position.x = 36.5;
+
+        unload(&mut world, 1, -1);
+
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (1, 1));
+        assert!(world.get_entity(mob).is_ok());
+        unload(&mut world, 2, -1);
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (1, 1));
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_actor_that_crossed_into_a_chunk_that_is_still_loading_stays_stored() {
+        let (mut world, directory) = world_with_level("into_loading");
+        world.run_system_once(load_chunk_actors).unwrap();
+        finish_actor_loads(&mut world);
+        let mob = pig(&mut world, 7);
+        save_all_actors(&mut world);
+        load(&mut world, 2, -1);
+        world.run_system_once(load_chunk_actors).unwrap();
+        world.get_mut::<Transform>(mob).unwrap().position.x = 36.5;
+
+        unload(&mut world, 1, -1);
+        assert_eq!(stored(&mut world, 1, -1).len(), 1);
+
+        finish_actor_loads(&mut world);
+        save_all_actors(&mut world);
+        assert_eq!(stored(&mut world, 2, -1).len(), 1);
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_actor_listed_by_two_chunks_is_loaded_once() {
+        let (mut world, directory) = world_with_level("listed_twice");
+        let mob = pig(&mut world, 7);
+        let nbt = (world.resource::<ActorRegistry>().get("test:mob").unwrap().save)(&world, mob).unwrap();
+        world.despawn(mob);
+        let storage = levels::default_level(&world).storage().cloned().unwrap();
+        for x in [1, 2] {
+            storage.save_entities(DimensionType::Overworld, x, -1, &[(7, nbt.clone())], &HashSet::new(), &[]).unwrap();
+        }
+        load(&mut world, 2, -1);
+        world.run_system_once(load_chunk_actors).unwrap();
+        finish_actor_loads(&mut world);
+        assert_eq!(world.query::<&ActorId>().iter(&world).count(), 1);
+
+        save_all_actors(&mut world);
+
+        assert_eq!((stored(&mut world, 1, -1).len(), stored(&mut world, 2, -1).len()), (1, 0));
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }
