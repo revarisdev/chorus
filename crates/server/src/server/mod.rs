@@ -1,5 +1,6 @@
 use crate::schedule::{Finish, FinishStage, Receive, ReceiveStage};
-use bevy_app::{App, Plugin, PostStartup};
+use bevy_app::{App, AppExit, Plugin, PostStartup};
+use bevy_ecs::message::MessageReader;
 use bevy_ecs::prelude::{IntoScheduleConfigs, Res, Resource};
 use bevy_ecs::system::ResMut;
 use chorus_core::config::NetworkConfig;
@@ -135,7 +136,10 @@ impl Plugin for Server {
 }
 
 impl Server {
-    pub fn start(network: Res<NetworkConfig>) {
+    pub fn start(network: Res<NetworkConfig>, mut exits: MessageReader<AppExit>) {
+        if exits.read().next().is_some() {
+            return;
+        }
         info!("started on {}:{}", network.ip, network.port);
     }
 

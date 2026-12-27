@@ -1,6 +1,6 @@
-use bevy_app::App;
+use bevy_app::{App, AppExit};
 use chorus::DefaultPlugins;
 
-fn main() {
-    App::new().add_plugins(DefaultPlugins).run();
+fn main() -> AppExit {
+    App::new().add_plugins(DefaultPlugins).run()
 }
