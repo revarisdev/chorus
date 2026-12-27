@@ -11,6 +11,9 @@ use crate::generator::tasks::{Outcome, TaskKey, TaskStatus};
 use super::*;
 use glam::IVec2;
 
+/// Tasks handed to the pool per worker thread. Most of them take well under a millisecond and the pool is only refilled when the main thread polls.
+const QUEUED_PER_THREAD: usize = 32;
+
 impl<G: Generator> Engine<G> {
     pub fn execute(handle: PhaseHandle<G>, generator: &G, cell: IVec2, mut context: PhaseContext<G>) -> (Outcome, Outbox) {
         RUNNING_PHASE.with(|running| running.set(handle.name));
@@ -170,7 +173,7 @@ impl<G: Generator> Engine<G> {
     }
 
     pub fn fill_pool(&mut self, pool: &TaskPool) {
-        while self.in_flight < pool.thread_num() * 2 {
+        while self.in_flight < pool.thread_num() * QUEUED_PER_THREAD {
             let Some(key) = self.pop_ready() else { break };
             self.dispatch(key, pool);
         }

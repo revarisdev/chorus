@@ -960,4 +960,15 @@ mod nearest_first {
         assert_eq!(graph.reach[&PhaseId::of::<Shape>()], 1.0);
         assert_eq!(graph.reach[&PhaseId::of::<Ground>()], 2f64.sqrt(), "one step beside and one across");
     }
+
+    #[test]
+    fn one_poll_hands_every_worker_a_backlog() {
+        let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let mut graph = Engine::new(DemandToy);
+        for x in 0..32 * pool.thread_num() as i32 {
+            graph.request(IVec2::new(x, 0));
+        }
+        WorldGenerator::tick(&mut graph);
+        assert!(graph.in_flight >= 16 * pool.thread_num(), "{} tasks for {} workers", graph.in_flight, pool.thread_num());
+    }
 }

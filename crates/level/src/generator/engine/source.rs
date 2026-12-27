@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bevy_tasks::AsyncComputeTaskPool;
 use rustc_hash::FxHashMap;
@@ -11,6 +11,9 @@ use crate::generator::phase::PhaseId;
 
 use super::*;
 use glam::IVec2;
+
+/// How long one poll generates on the main thread when the pool has no worker threads.
+const INLINE_SLICE: Duration = Duration::from_millis(2);
 
 impl<G: Generator> WorldGenerator for Engine<G> {
     fn request_chunk(&mut self, x: i32, z: i32) {
@@ -49,7 +52,10 @@ impl<G: Generator> WorldGenerator for Engine<G> {
         }
 
         if pool.thread_num() == 0 {
-            if let Some(key) = self.pop_ready() {
+            let started = Instant::now();
+            while started.elapsed() < INLINE_SLICE
+                && let Some(key) = self.pop_ready()
+            {
                 match self.start(key) {
                     Ok(Some((handle, cell, context))) => {
                         let (outcome, pushes) = Self::execute(handle, &self.generator, cell, context);
