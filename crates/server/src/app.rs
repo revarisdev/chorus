@@ -1,7 +1,8 @@
 use bevy_app::{App, AppExit, Last, Plugin, PluginsState, TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
-use bevy_ecs::prelude::World;
+use bevy_ecs::prelude::{Resource, World};
 use chorus_core::config::ServerConfig;
 use chorus_core::schedule::{Scheduler, TickClock, run_tasks};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::{Duration, Instant};
 
 const EMBEDDED_TASK_BUDGET: Duration = Duration::from_millis(10);
@@ -21,6 +22,10 @@ pub enum RunMode {
     /// Nothing drives the app or the scheduler; for tests that call `App::update` and `run_tasks` themselves.
     Manual,
 }
+
+/// Called when a panic ends [`RunMode::Loop`] after the first complete update, before the panic continues. The world is as the panic left it; a panic in the handler is dropped.
+#[derive(Resource, Clone, Copy)]
+pub struct PanicHandler(pub fn(&mut World));
 
 /// Sets the app runner for the chosen [`RunMode`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,6 +48,16 @@ impl Plugin for RunnerPlugin {
 }
 
 fn run_loop(mut app: App) -> AppExit {
+    let mut started = false;
+    catch_unwind(AssertUnwindSafe(|| drive(&mut app, &mut started))).unwrap_or_else(|panic| {
+        if started && let Some(&PanicHandler(handle)) = app.world().get_resource() {
+            let _ = catch_unwind(AssertUnwindSafe(|| handle(app.world_mut())));
+        }
+        resume_unwind(panic)
+    })
+}
+
+fn drive(app: &mut App, started: &mut bool) -> AppExit {
     if app.plugins_state() != PluginsState::Cleaned {
         while app.plugins_state() == PluginsState::Adding {
             bevy_tasks::tick_global_task_pools_on_main_thread();
@@ -53,6 +68,7 @@ fn run_loop(mut app: App) -> AppExit {
 
     loop {
         app.update();
+        *started = true;
 
         if let Some(exit) = app.should_exit() {
             return exit;
