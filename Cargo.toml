@@ -105,6 +105,11 @@ zip = "9.5.1"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }
 libc = "0.2.191"
 
+# Fixes for lost joins, dropped players and lost disconnect reasons that no release has yet.
+[patch.crates-io]
+nethernet = { git = "https://github.com/revarisdev/nethernet", branch = "perbaikan" }
+bevy-nethernet = { git = "https://github.com/revarisdev/nethernet", branch = "perbaikan" }
+
 [package]
 name = "chorus"
 version.workspace = true

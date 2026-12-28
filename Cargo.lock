@@ -1164,8 +1164,7 @@ dependencies = [
 [[package]]
 name = "bevy-nethernet"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09f73d3665fc3dc3799019f1c87c9b41f2fc61074c4340a078f52c129a105958"
+source = "git+https://github.com/revarisdev/nethernet?branch=perbaikan#b21531b03bf72425b6301195ede8f16d5c9c96c0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -3547,8 +3546,7 @@ dependencies = [
 [[package]]
 name = "nethernet"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32b7ea7ef0ae7e12f2d166c929321064c6730a03317daff62ab4726b3680b447"
+source = "git+https://github.com/revarisdev/nethernet?branch=perbaikan#b21531b03bf72425b6301195ede8f16d5c9c96c0"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",
