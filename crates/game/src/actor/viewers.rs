@@ -9,28 +9,91 @@ use crate::server::ServerState;
 use crate::world::chunks::DimensionSwitched;
 use crate::world::chunks::net::ClientWorldState;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
-use bevy_ecs::prelude::{Commands, Component, Entity, Has, Local, Query, Res, With, Without};
+use bevy_ecs::prelude::{Commands, Component, Entity, EntityCommands, EntityEvent, EntityWorldMut, Has, In, Local, Query, Res, With, Without, World};
 use bevy_ecs::query::QueryData;
 use std::collections::HashSet;
 
 #[derive(Component, Default, Debug)]
 pub struct Viewers(pub HashSet<Entity>);
 
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct Hidden;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The actor itself, near the viewer.
+    World,
+    /// The player on the player list, with its skin, and on the locator bar.
+    List,
+}
 
+/// Asked before `viewer` is shown the actor. The answer stands until `review_views` is called for one of them,
+/// except that a refused view of the world is asked for again every tick.
+#[derive(EntityEvent, Clone, Debug)]
+pub struct ViewAttempt {
+    #[event_target]
+    pub entity: Entity,
+    pub viewer: Entity,
+    pub view: View,
+    cancelled: bool,
+}
+
+impl ViewAttempt {
+    pub fn new(actor: Entity, viewer: Entity, view: View) -> Self {
+        Self {
+            entity: actor,
+            viewer,
+            view,
+            cancelled: false,
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+#[derive(Message, Clone, Copy, Debug)]
+pub struct ViewsChanged {
+    pub entity: Entity,
+}
+
+pub trait ViewerCommandsExt {
+    /// Asks again who sees this actor and whom it sees.
+    fn review_views(&mut self) -> &mut Self;
+}
+
+impl ViewerCommandsExt for EntityCommands<'_> {
+    fn review_views(&mut self) -> &mut Self {
+        self.queue_silenced(|mut actor: EntityWorldMut| {
+            let entity = actor.id();
+            actor.world_scope(|world| world.write_message(ViewsChanged { entity }));
+        })
+    }
+}
+
+/// Not taking part in the world: nothing can reach or target it, and nothing spawns or sleeps because of it.
 #[derive(Component, Clone, Copy, Debug, Default)]
-pub struct SeesHidden;
+pub struct Absent;
+
+/// On a player, the other players whose lists it is kept off.
+#[derive(Component, Default, Debug)]
+pub struct UnlistedFor(pub HashSet<Entity>);
+
+pub fn is_listed_for(unlisted: Option<&UnlistedFor>, viewer: Entity) -> bool {
+    unlisted.is_none_or(|unlisted| !unlisted.0.contains(&viewer))
+}
 
 #[derive(QueryData)]
 pub struct Presence {
     pub gamemode: Option<&'static Gamemode>,
-    pub hidden: Has<Hidden>,
+    pub absent: Has<Absent>,
 }
 
 impl PresenceItem<'_, '_> {
     pub fn is_present(&self) -> bool {
-        !self.hidden && self.gamemode.is_none_or(Gamemode::visible)
+        !self.absent && self.gamemode.is_none_or(Gamemode::visible)
     }
 }
 
@@ -80,8 +143,7 @@ struct Watcher {
     dimension: DimensionId,
     center: (i32, i32),
     radius: i32,
-    sees_hidden: bool,
-    sees_concealed: bool,
+    sees_spectators: bool,
 }
 
 pub fn forget_actors_after_dimension_switch(mut switched: MessageReader<DimensionSwitched>, mut actors: Query<(&ActorId, &mut Viewers)>, mut hidden: MessageWriter<ActorHidden>) {
@@ -98,48 +160,49 @@ pub fn forget_actors_after_dimension_switch(mut switched: MessageReader<Dimensio
 }
 
 pub fn update_viewers(
-    mut actors: Query<(Entity, &Transform, &DimensionId, &ActorId, &mut Viewers, Has<Hidden>), Without<Despawn>>,
+    mut actors: Query<(Entity, &Transform, &DimensionId, &ActorId, &mut Viewers), Without<Despawn>>,
     sessions: Query<&Session>,
     server: Res<ServerState>,
     loading: Query<&ClientWorldState>,
-    views: Query<(Entity, &ChunkView, &Gamemode, Has<SeesHidden>)>,
-    mut shown: MessageWriter<ActorShown>,
+    views: Query<(Entity, &ChunkView, &Gamemode)>,
+    mut changed: MessageReader<ViewsChanged>,
     mut hidden: MessageWriter<ActorHidden>,
     mut wanted: Local<Vec<Entity>>,
-) {
+) -> Vec<ViewAttempt> {
+    let mut attempts = Vec::new();
+    let reviewed: HashSet<Entity> = changed.read().map(|changed| changed.entity).collect();
     let watchers: Vec<Watcher> = views
         .iter()
         .filter(|(entity, ..)| sessions.get(*entity).is_ok_and(|session| session.get_state() == SessionState::Play))
         .filter(|(entity, ..)| !loading.get(*entity).is_ok_and(|state| state.is_loading(server.tick())))
-        .filter_map(|(entity, view, gamemode, marked)| {
+        .filter_map(|(entity, view, gamemode)| {
             Some(Watcher {
                 entity,
                 dimension: view.dimension,
                 center: view.center?,
                 radius: view.radius,
-                sees_hidden: marked || !gamemode.visible(),
-                sees_concealed: marked,
+                sees_spectators: !gamemode.visible(),
             })
         })
         .collect();
 
-    for (actor_entity, transform, dimension, actor, mut viewers, concealed) in &mut actors {
+    for (actor_entity, transform, dimension, actor, mut viewers) in &mut actors {
         let chunk = ((transform.position.x.floor() as i32) >> 4, (transform.position.z.floor() as i32) >> 4);
-        let visible = views.get(actor_entity).map_or(true, |(_, _, gamemode, _)| gamemode.visible());
+        let visible = views.get(actor_entity).map_or(true, |(_, _, gamemode)| gamemode.visible());
         wanted.clear();
         wanted.extend(
             watchers
                 .iter()
                 .filter(|watcher| {
                     watcher.entity != actor_entity
-                        && (!concealed || watcher.sees_concealed)
-                        && (visible || watcher.sees_hidden)
+                        && (visible || watcher.sees_spectators)
                         && watcher.dimension == *dimension
                         && (chunk.0 - watcher.center.0).pow(2) + (chunk.1 - watcher.center.1).pow(2) <= watcher.radius * watcher.radius
                 })
                 .map(|watcher| watcher.entity),
         );
-        if wanted.len() == viewers.0.len() && wanted.iter().all(|entity| viewers.0.contains(entity)) {
+        let review = |viewer: &Entity| !reviewed.is_empty() && (reviewed.contains(&actor_entity) || reviewed.contains(viewer));
+        if !wanted.iter().any(review) && wanted.len() == viewers.0.len() && wanted.iter().all(|entity| viewers.0.contains(entity)) {
             continue;
         }
         let left: Vec<Entity> = viewers.0.iter().copied().filter(|entity| !wanted.contains(entity)).collect();
@@ -150,10 +213,25 @@ pub fn update_viewers(
                 unique_id: actor.unique_id,
             });
         }
-        for &viewer in wanted.iter() {
+        let new = wanted.iter().filter(|viewer| !viewers.0.contains(viewer) || review(viewer));
+        attempts.extend(new.map(|&viewer| ViewAttempt::new(actor_entity, viewer, View::World)));
+    }
+    attempts
+}
+
+pub fn admit_viewers(In(attempts): In<Vec<ViewAttempt>>, world: &mut World) {
+    for mut attempt in attempts {
+        world.trigger_ref(&mut attempt);
+        let ViewAttempt { entity: actor, viewer, cancelled, .. } = attempt;
+        let Some(mut viewers) = world.get_mut::<Viewers>(actor) else { continue };
+        if !cancelled {
             if viewers.0.insert(viewer) {
-                shown.write(ActorShown { actor: actor_entity, viewer });
+                world.write_message(ActorShown { actor, viewer });
             }
+        } else if viewers.0.remove(&viewer)
+            && let Some(&ActorId { unique_id, .. }) = world.get::<ActorId>(actor)
+        {
+            world.write_message(ActorHidden { viewer, unique_id });
         }
     }
 }
@@ -175,6 +253,7 @@ mod tests {
     use super::*;
     use bevy_app::App;
     use bevy_ecs::message::Messages;
+    use bevy_ecs::prelude::{IntoSystem, On, Resource};
     use bevy_ecs::system::RunSystemOnce;
     use glam::Vec3;
 
@@ -185,8 +264,8 @@ mod tests {
             (world.spawn_empty().id(), true),
             (world.spawn(Gamemode::Adventure).id(), true),
             (world.spawn(Gamemode::Spectator).id(), false),
-            (world.spawn((Gamemode::Adventure, Hidden)).id(), false),
-            (world.spawn(Hidden).id(), false),
+            (world.spawn((Gamemode::Adventure, Absent)).id(), false),
+            (world.spawn(Absent).id(), false),
         ];
         for (entity, present) in cases {
             let seen = world.run_system_once(move |actors: Query<Presence>| actors.get(entity).unwrap().is_present()).unwrap();
@@ -223,6 +302,7 @@ mod tests {
         app.insert_resource(ServerState::new())
             .add_message::<ActorShown>()
             .add_message::<ActorHidden>()
+            .add_message::<ViewsChanged>()
             .add_message::<crate::network::session::state::SessionStateChanged>();
         app
     }
@@ -272,7 +352,7 @@ mod tests {
     }
 
     fn update(app: &mut App) -> (Vec<(Entity, Entity)>, Vec<(Entity, i64)>) {
-        app.world_mut().run_system_once(update_viewers).unwrap();
+        app.world_mut().run_system_once(update_viewers.pipe(admit_viewers)).unwrap();
         let shown = app.world_mut().resource_mut::<Messages<ActorShown>>().drain().map(|shown| (shown.actor, shown.viewer)).collect();
         let hidden = app
             .world_mut()
@@ -284,60 +364,46 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_player_is_never_shown_but_still_sees_others() {
-        let mut app = viewing_app();
-        let hidden = spawn_player(&mut app, 1, Gamemode::Survival);
-        app.world_mut().entity_mut(hidden).insert(Hidden);
-        let watcher = spawn_player(&mut app, 2, Gamemode::Survival);
-        let spectator = spawn_player(&mut app, 3, Gamemode::Spectator);
-        let (shown, _) = update(&mut app);
-        assert!(shown.iter().all(|(actor, _)| *actor != hidden));
-        assert!(shown.contains(&(watcher, hidden)));
-        assert!(app.world().get::<Viewers>(hidden).unwrap().0.is_empty());
-        assert!(!app.world().get::<Viewers>(spectator).unwrap().0.contains(&hidden));
-    }
+    fn a_refused_viewer_is_shown_the_actor_once_that_is_over() {
+        #[derive(Resource)]
+        struct Refused(Option<Entity>);
 
-    #[test]
-    fn hiding_a_player_removes_it_from_every_viewer() {
         let mut app = viewing_app();
-        let player = spawn_player(&mut app, 1, Gamemode::Survival);
-        let watcher = spawn_player(&mut app, 2, Gamemode::Survival);
+        app.insert_resource(Refused(None));
+        app.add_observer(|mut attempt: On<ViewAttempt>, refused: Res<Refused>| {
+            if refused.0 == Some(attempt.viewer) {
+                attempt.cancel();
+            }
+        });
+        let player = spawn_player(&mut app, 1, Gamemode::Adventure);
+        let refused = spawn_player(&mut app, 2, Gamemode::Adventure);
+        let other = spawn_player(&mut app, 3, Gamemode::Adventure);
         update(&mut app);
-        assert!(app.world().get::<Viewers>(player).unwrap().0.contains(&watcher));
-        app.world_mut().entity_mut(player).insert(Hidden);
-        let (shown, hidden) = update(&mut app);
-        assert!(shown.is_empty());
-        assert_eq!(hidden, vec![(watcher, 1)]);
-        assert!(app.world().get::<Viewers>(player).unwrap().0.is_empty());
-        assert_eq!(app.world().get::<Gamemode>(player), Some(&Gamemode::Survival));
+        app.insert_resource(Refused(Some(refused)));
+        assert_eq!(update(&mut app), (vec![], vec![]));
+        app.world_mut().commands().entity(player).review_views();
+        app.world_mut().flush();
+        assert_eq!(update(&mut app), (vec![], vec![(refused, 1)]));
+        assert_eq!(update(&mut app), (vec![], vec![]));
+        assert_eq!(app.world().get::<Viewers>(player).unwrap().0, HashSet::from([other]));
+        app.insert_resource(Refused(None));
+        assert_eq!(update(&mut app), (vec![(player, refused)], vec![]));
     }
 
     #[test]
-    fn revealing_a_player_spawns_it_again() {
+    fn a_reviewed_viewer_loses_everyone_who_refuses_it() {
         let mut app = viewing_app();
-        let player = spawn_player(&mut app, 1, Gamemode::Survival);
-        app.world_mut().entity_mut(player).insert(Hidden);
-        let watcher = spawn_player(&mut app, 2, Gamemode::Survival);
+        let first = spawn_player(&mut app, 1, Gamemode::Adventure);
+        let second = spawn_player(&mut app, 2, Gamemode::Adventure);
         update(&mut app);
-        app.world_mut().entity_mut(player).remove::<Hidden>();
-        let (shown, hidden) = update(&mut app);
-        assert_eq!(shown, vec![(player, watcher)]);
-        assert!(hidden.is_empty());
-    }
-
-    #[test]
-    fn a_viewer_marked_as_seeing_hidden_sees_hidden_players() {
-        let mut app = viewing_app();
-        let hidden = spawn_player(&mut app, 1, Gamemode::Adventure);
-        app.world_mut().entity_mut(hidden).insert((Hidden, SeesHidden));
-        let other_hidden = spawn_player(&mut app, 2, Gamemode::Adventure);
-        app.world_mut().entity_mut(other_hidden).insert((Hidden, SeesHidden));
-        let player = spawn_player(&mut app, 3, Gamemode::Adventure);
-        let (shown, _) = update(&mut app);
-        assert!(shown.contains(&(hidden, other_hidden)));
-        assert!(shown.contains(&(other_hidden, hidden)));
-        assert!(shown.contains(&(player, hidden)));
-        assert!(!shown.contains(&(hidden, player)));
-        assert!(!app.world().get::<Viewers>(hidden).unwrap().0.contains(&player));
+        app.add_observer(move |mut attempt: On<ViewAttempt>| {
+            if attempt.viewer == second {
+                attempt.cancel();
+            }
+        });
+        app.world_mut().commands().entity(second).review_views();
+        app.world_mut().flush();
+        assert_eq!(update(&mut app), (vec![], vec![(second, 1)]));
+        assert_eq!(app.world().get::<Viewers>(second).unwrap().0, HashSet::from([first]));
     }
 }

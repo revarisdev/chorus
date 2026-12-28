@@ -8,6 +8,7 @@ use bedrock::protocol::v898::packets::InteractPacket;
 use bedrock::protocol::v975::packets::ActorEventPacket;
 use bedrock::protocol::v2225::packets::AnimatePacket;
 use bevy_app::{App, Plugin};
+use bevy_ecs::prelude::IntoSystem;
 use bevy_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 
 pub mod ai;
@@ -29,6 +30,7 @@ pub mod query;
 pub mod riding;
 pub mod spawning;
 pub mod storage;
+pub mod targeting;
 pub mod ticking;
 pub mod viewers;
 pub mod wetness;
@@ -73,6 +75,7 @@ impl Plugin for ActorPlugin {
             .add_message::<riding::DismountRequest>()
             .add_message::<riding::RideLinked>()
             .add_message::<viewers::ActorSwung>()
+            .add_message::<viewers::ViewsChanged>()
             .add_message::<viewers::ActorBurningChanged>()
             .add_message::<fire::SetOnFireRequest>()
             .add_message::<crate::player::ArmorChanged>()
@@ -82,7 +85,7 @@ impl Plugin for ActorPlugin {
                 Dimensions,
                 (
                     viewers::forget_actors_after_dimension_switch,
-                    viewers::update_viewers,
+                    viewers::update_viewers.pipe(viewers::admit_viewers),
                     item::renew_client_item_lifespans,
                     player::track_joined_players,
                     kind::sync_summon_enum,
@@ -105,7 +108,13 @@ impl Plugin for ActorPlugin {
                         .chain(),
                     item::tick_item_entities,
                     (orb::tick_orbs, orb::attract_orbs).chain(),
-                    (crowding::push_crowds, locomotion::move_mobs, ai::run_brains, locomotion::control_mobs)
+                    (
+                        crowding::push_crowds,
+                        locomotion::move_mobs,
+                        ai::reach_of_mobs.pipe(targeting::ask_targets),
+                        ai::run_brains,
+                        locomotion::control_mobs,
+                    )
                         .chain()
                         .before(DamageStage::Request),
                     physics::apply_physics,
