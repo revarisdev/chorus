@@ -1186,6 +1186,31 @@ mod tests {
     }
 
     #[test]
+    fn rejecting_the_save_enqueue_keeps_the_chunk_dirty_and_loaded() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let path = std::env::temp_dir().join(format!("chorus-closed-chunk-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut registry = chorus_block::block_registry::BlockRegistry::new();
+        registry.register_all(chorus_vanilla_data::DEFINITIONS.iter().copied());
+        let mut storage = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        let mut dimension = Dimension::new(DimensionType::Overworld, Toy);
+        load(&mut dimension, 3, 2);
+        let mut dimension = dimension.with_storage(storage.handle().clone());
+        dimension.persist_chunk(3, 2);
+        assert_eq!(dimension.unsaved_count(), 1);
+        storage.close().unwrap();
+        let mut none = StoredBlockEntities::default();
+        assert_eq!(dimension.save(&none), 0);
+        assert_eq!(dimension.unsaved_count(), 1);
+        assert_eq!(dimension.unload_chunks(|_, _| false, &mut none), 0);
+        assert!(dimension.get_chunk(3, 2).is_some());
+        assert_eq!(storage.pending_writes(), 0);
+        drop(dimension);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn unloading_clean_protected_terrain_still_hands_off_its_actor_list() {
         AsyncComputeTaskPool::get_or_init(TaskPool::default);
         let mut dimension = Dimension::new(DimensionType::Overworld, Toy);

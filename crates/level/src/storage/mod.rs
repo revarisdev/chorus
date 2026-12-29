@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::warn;
@@ -188,7 +188,7 @@ pub struct StorageHandle {
     path: PathBuf,
     in_memory: bool,
     codec: Arc<ChunkCodec>,
-    requests: Sender<Request>,
+    requests: Mutex<Option<Sender<Request>>>,
     queued_writes: Arc<AtomicUsize>,
 }
 
@@ -201,27 +201,45 @@ impl StorageHandle {
         self.codec.resolve_block_tag(tag)
     }
 
+    // Serializing enqueue against close ensures every accepted request is already
+    // in the driver's queue when shutdown begins draining it.
+    fn enqueue(&self, request: Request) -> StorageResult<()> {
+        let requests = self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let closed = || StorageError::Database("the level database no longer accepts requests".into());
+        requests.as_ref().ok_or_else(closed)?.send(request).map_err(|_| closed())
+    }
+
+    fn stop_requests(&self) {
+        drop(self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    }
+
     pub fn request_chunk(&self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32, reply: Sender<LoadResult>) {
-        let _ = self.requests.send(Request::Load { dimension, definition, x, z, reply });
+        if let Err(err) = self.enqueue(Request::Load { dimension, definition, x, z, reply: reply.clone() }) {
+            let _ = reply.send((x, z, Err(err)));
+        }
     }
 
     pub fn request_player(&self, uuid: &str, reply: Sender<PlayerRead>) {
-        let _ = self.requests.send(Request::Player { uuid: uuid.to_owned(), reply });
+        if let Err(err) = self.enqueue(Request::Player { uuid: uuid.to_owned(), reply: reply.clone() }) {
+            let _ = reply.send(Err(err));
+        }
     }
 
     pub fn request_entities(&self, dimension: DimensionType, x: i32, z: i32, reply: Sender<EntitiesResult>) {
-        let _ = self.requests.send(Request::Entities { dimension, x, z, reply });
+        if let Err(err) = self.enqueue(Request::Entities { dimension, x, z, reply: reply.clone() }) {
+            let _ = reply.send((dimension, x, z, Err(err)));
+        }
     }
 
-    pub fn write_actors(&self, batch: ActorBatch) {
-        self.write(batch.into_writes());
+    /// A successful result means the batch is enqueued, not yet durable.
+    pub fn write_actors(&self, batch: ActorBatch) -> StorageResult<()> {
+        self.write(batch.into_writes())
     }
 
     pub fn save_player(&self, uuid: &str, data: &PlayerData) -> StorageResult<()> {
         let mut batch = WriteBatch::new();
         batch.put(player_key(uuid), &nbtx::to_le_bytes(&data.to_nbt())?);
-        self.write(batch);
-        Ok(())
+        self.write(batch)
     }
 
     pub fn decode_player(&self, uuid: &str, bytes: Option<Vec<u8>>) -> StorageResult<Option<PlayerData>> {
@@ -230,20 +248,23 @@ impl StorageHandle {
             .map_err(StorageError::from)
             .and_then(|nbt| PlayerData::from_nbt(&nbt).ok_or(StorageError::Malformed("player data")));
         if decoded.is_err() {
-            let _ = self.requests.send(Request::BackupPlayer { key: corrupt_player_key(uuid), bytes });
+            if let Err(err) = self.enqueue(Request::BackupPlayer { key: corrupt_player_key(uuid), bytes }) {
+                warn!("could not queue backup of unreadable player {uuid}: {err}");
+            }
         }
         decoded.map(Some)
     }
 
-    fn write(&self, batch: WriteBatch) {
+    fn write(&self, batch: WriteBatch) -> StorageResult<()> {
         if batch.is_empty() {
-            return;
+            return Ok(());
         }
         self.queued_writes.fetch_add(1, Ordering::Relaxed);
-        if self.requests.send(Request::Write(batch)).is_err() {
+        let result = self.enqueue(Request::Write(batch));
+        if result.is_err() {
             self.queued_writes.fetch_sub(1, Ordering::Relaxed);
-            warn!("dropped a write sent after the level database was closed");
         }
+        result
     }
 
     pub fn save_chunk(&self, dimension: DimensionType, chunk: &Chunk, current_tick: i64) -> StorageResult<()> {
@@ -251,8 +272,7 @@ impl StorageHandle {
     }
 
     pub fn save_chunk_with_ticks(&self, dimension: DimensionType, chunk: &Chunk, live: &[BlockEntity], ticks: &[PendingTick], current_tick: i64) -> StorageResult<()> {
-        self.write(self.codec.encode_chunk(dimension, chunk, live, ticks, current_tick)?);
-        Ok(())
+        self.write(self.codec.encode_chunk(dimension, chunk, live, ticks, current_tick)?)
     }
 
     pub fn files(&self) -> std::io::Result<Vec<(PathBuf, u64)>> {
@@ -295,13 +315,21 @@ impl StorageHandle {
     }
 
     pub fn save_level_data(&self, data: LevelData) {
-        let _ = self.requests.send(Request::LevelData(Box::new(data)));
+        if let Err(err) = self.enqueue(Request::LevelData(Box::new(data))) {
+            warn!("could not queue level metadata for saving: {err}");
+        }
     }
 }
 
 pub struct LevelStorage {
     handle: Arc<StorageHandle>,
     driver: Driver,
+}
+
+impl Drop for LevelStorage {
+    fn drop(&mut self) {
+        self.handle.stop_requests();
+    }
 }
 
 impl Deref for LevelStorage {
@@ -354,7 +382,7 @@ impl LevelStorage {
             path,
             in_memory,
             codec,
-            requests: sender,
+            requests: Mutex::new(Some(sender)),
             queued_writes,
         });
         Ok(Self { handle, driver })
@@ -450,6 +478,7 @@ impl LevelStorage {
     }
 
     pub fn close(&mut self) -> StorageResult<()> {
+        self.handle.stop_requests();
         self.driver.release();
         self.driver.close()
     }
@@ -473,7 +502,7 @@ mod tests {
         storage.request_player("absent", reply.clone());
         let mut batch = WriteBatch::new();
         batch.put(player_key("present"), b"stored");
-        storage.write(batch);
+        storage.write(batch).unwrap();
         storage.request_player("present", reply);
         settle(&mut storage);
         assert_eq!(replies.try_recv().unwrap().unwrap(), None);
@@ -498,7 +527,7 @@ mod tests {
             batch.delete_actor(*id);
         }
         batch.put_chunk(DimensionType::Overworld, 1, -1, &[7, 9, 11]);
-        storage.write_actors(batch);
+        storage.write_actors(batch).unwrap();
         let (reply, replies) = unbounded();
         storage.request_entities(DimensionType::Overworld, 1, -1, reply.clone());
         storage.request_entities(DimensionType::Overworld, 5, 5, reply);
@@ -517,6 +546,42 @@ mod tests {
     }
 
     #[test]
+    fn closed_and_dropped_storage_handles_reject_nonempty_writes() {
+        let registry = registry();
+        for explicitly_closed in [true, false] {
+            let world = TempWorld::new(if explicitly_closed { "closed-write" } else { "dropped-write" });
+            let mut storage = Some(LevelStorage::open(&world.0, &registry, 4).unwrap());
+            let handle = storage.as_ref().unwrap().handle().clone();
+            let dimension = DimensionType::Overworld;
+            let chunk = stone_chunk(&registry, 7);
+            storage.as_ref().unwrap().put(player_key("queued-before-close"), b"before".to_vec());
+            if explicitly_closed {
+                storage.as_mut().unwrap().close().unwrap();
+                // Unlike dropping the Driver, explicit close leaves its Receiver allocated.
+            } else {
+                drop(storage.take());
+            }
+
+            assert!(handle.save_chunk(dimension, &chunk, 0).is_err());
+            assert!(handle.save_player("late", &sample_player()).is_err());
+            let mut batch = ActorBatch::default();
+            batch.put_chunk(dimension, 7, 0, &[1]);
+            assert!(handle.write_actors(batch).is_err());
+            assert_eq!(handle.queued_writes.load(Ordering::Relaxed), 0);
+            let (reply, responses) = unbounded();
+            handle.request_entities(dimension, 7, 0, reply);
+            assert!(responses.try_recv().unwrap().3.is_err());
+
+            drop(storage);
+            let mut reopened = LevelStorage::open(&world.0, &registry, 4).unwrap();
+            assert_eq!(reopened.get(&player_key("queued-before-close")).unwrap(), Some(b"before".to_vec()));
+            assert!(reopened.get(&player_key("late")).unwrap().is_none());
+            assert!(reopened.load_chunk(dimension, dimension.definition(), 7, 0).unwrap().is_none());
+            assert!(reopened.load_entities(dimension, 7, 0).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn an_unreadable_actor_does_not_hide_the_others() {
         let world = TempWorld::new("unreadable-actor");
         let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
@@ -525,7 +590,7 @@ mod tests {
         storage.put(actor_key(&7i64.to_le_bytes()), b"broken".to_vec());
         batch.put_actor(9, &actor).unwrap();
         batch.put_chunk(DimensionType::Overworld, 1, -1, &[7, 9]);
-        storage.write_actors(batch);
+        storage.write_actors(batch).unwrap();
         let (reply, replies) = unbounded();
         storage.request_entities(DimensionType::Overworld, 1, -1, reply);
         settle(&mut storage);
@@ -535,7 +600,7 @@ mod tests {
         let mut save = ActorBatch::default();
         save.put_actor(9, &actor).unwrap();
         save.put_chunk(DimensionType::Overworld, 1, -1, &[7, 9]);
-        storage.write_actors(save);
+        storage.write_actors(save).unwrap();
         storage.flush_blocking().unwrap();
         assert_eq!(storage.get(&actor_key(&7i64.to_le_bytes())).unwrap(), Some(b"broken".to_vec()));
         assert_eq!(storage.get(&digp_key(0, 1, -1)).unwrap(), Some([7i64.to_le_bytes(), 9i64.to_le_bytes()].concat()));
@@ -558,7 +623,7 @@ mod tests {
             }
         }
         batch.put_chunk(dim, 1, -1, &ids);
-        storage.write_actors(batch);
+        storage.write_actors(batch).unwrap();
         let (reply, replies) = unbounded();
         storage.request_entities(dim, 1, -1, reply);
         settle(&mut storage);
@@ -572,7 +637,7 @@ mod tests {
             }
         }
         updated.put_chunk(dim, 1, -1, &loaded.actors.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        storage.write_actors(updated);
+        storage.write_actors(updated).unwrap();
         storage.close().unwrap();
         drop(storage);
         let mut reopened = LevelStorage::open(&world.0, &registry(), 4).unwrap();
@@ -596,7 +661,7 @@ mod tests {
                 .unwrap();
         }
         batch.put_chunk(DimensionType::Overworld, 1, -1, &(0..8).collect::<Vec<_>>());
-        storage.write_actors(batch);
+        storage.write_actors(batch).unwrap();
         storage.close().unwrap();
         drop(storage);
         damage_table(&world);
@@ -858,21 +923,21 @@ mod tests {
         let mut initial = ActorBatch::default();
         initial.put_actor(1, &nbt(1)).unwrap();
         initial.put_chunk(dim, 0, 0, &[1]);
-        storage.write_actors(initial);
+        storage.write_actors(initial).unwrap();
         storage.flush_blocking().unwrap();
         disk.set_full(true);
         let mut first = ActorBatch::default();
         first.put_actor(1, &nbt(11)).unwrap();
         first.put_actor(2, &nbt(2)).unwrap();
         first.put_chunk(dim, 0, 0, &[1, 2]);
-        storage.write_actors(first);
+        storage.write_actors(first).unwrap();
         drive_until(&mut storage, |s| s.write_failure().is_some());
         let mut update = ActorBatch::default();
         update.delete_actor(1);
         update.put_actor(2, &nbt(22)).unwrap();
         update.put_chunk(dim, 0, 0, &[]);
         update.put_chunk(dim, 2, 2, &[2]);
-        storage.write_actors(update);
+        storage.write_actors(update).unwrap();
         let (reply, replies) = unbounded();
         storage.request_entities(dim, 2, 2, reply);
         drive_until(&mut storage, |_| !replies.is_empty());

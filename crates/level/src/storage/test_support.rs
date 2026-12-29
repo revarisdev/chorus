@@ -18,13 +18,13 @@ impl LevelStorage {
     pub(super) fn put(&self, key: Vec<u8>, value: Vec<u8>) {
         let mut batch = WriteBatch::new();
         batch.put(&key, &value);
-        self.write(batch);
+        self.write(batch).unwrap();
     }
 
     pub(super) fn delete(&self, key: Vec<u8>) {
         let mut batch = WriteBatch::new();
         batch.delete(&key);
-        self.write(batch);
+        self.write(batch).unwrap();
     }
 
     pub(super) fn get(&mut self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
