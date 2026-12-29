@@ -1245,4 +1245,185 @@ mod tests {
         assert_eq!(overworld, [(-3, 7), (0, 0), (1, -1)]);
         assert_eq!(storage.chunk_positions(DimensionType::Nether).unwrap(), [(5, 5)]);
     }
+
+    fn epoch_actor(marker: i32) -> nbtx::Value {
+        nbtx::Value::Compound(nbtx::Compound::from_iter([("marker".into(), nbtx::Value::Int(marker))]))
+    }
+
+    fn stage_epoch_state(storage: &LevelStorage, registry: &BlockRegistry, marker: u8) {
+        let mut actor = ActorBatch::default();
+        actor.put_actor(41, &epoch_actor(i32::from(marker))).unwrap();
+        actor.put_chunk(DimensionType::Overworld, 0, 0, &[41]);
+        storage.write_actors(actor).unwrap();
+        let mut player = sample_player();
+        player.selected_slot = marker;
+        storage.save_player("epoch-player", &player).unwrap();
+        let mut chunk = stone_chunk(registry, 0);
+        let block = if marker == 1 { "minecraft:stone" } else { "minecraft:dirt" };
+        chunk.set_block(1, 10, 1, 0, registry.get_block_id(block).unwrap().raw());
+        storage.save_chunk(DimensionType::Overworld, &chunk, 0).unwrap();
+    }
+
+    fn assert_epoch_state(storage: &mut LevelStorage, registry: &BlockRegistry, marker: u8) {
+        assert_eq!(storage.load_player("epoch-player").unwrap().unwrap().selected_slot, marker);
+        assert_eq!(storage.load_entities(DimensionType::Overworld, 0, 0).unwrap(), [epoch_actor(i32::from(marker))]);
+        let chunk = storage.load_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 0, 0).unwrap().unwrap();
+        let block = if marker == 1 { "minecraft:stone" } else { "minecraft:dirt" };
+        assert_eq!(chunk.get_block(1, 10, 1, 0), Some(registry.get_block_id(block).unwrap().raw()));
+    }
+
+    fn commit_gameplay(storage: &mut LevelStorage) {
+        let receipt = storage.commit_epoch().unwrap();
+        storage.flush_blocking().unwrap();
+        receipt.try_recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn gameplay_staging_reads_latest_but_flush_and_close_do_not_publish_it() {
+        let world = TempWorld::new("gameplay-stage-close");
+        let registry = registry();
+        let mut storage = LevelStorage::open_gameplay(&world.0, &registry, 4).unwrap();
+        assert!(storage.is_gameplay());
+        stage_epoch_state(&storage, &registry, 1);
+        commit_gameplay(&mut storage);
+        stage_epoch_state(&storage, &registry, 2);
+        storage.flush_memtable();
+        // Flush may drive committed DB jobs, never advance an incomplete epoch.
+        assert_epoch_state(&mut storage, &registry, 2);
+        assert!(storage.flush_blocking().is_err());
+        assert!(storage.close().is_err());
+        drop(storage);
+        let mut reopened = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        assert!(!reopened.is_gameplay());
+        assert!(reopened.commit_epoch().is_err());
+        assert_epoch_state(&mut reopened, &registry, 1);
+    }
+
+    #[test]
+    fn gameplay_hold_requires_complete_epoch_and_release_does_not_commit_staged_data() {
+        let world = TempWorld::new("gameplay-hold");
+        let registry = registry();
+        let mut storage = LevelStorage::open_gameplay(&world.0, &registry, 4).unwrap();
+        stage_epoch_state(&storage, &registry, 1);
+        assert_eq!(hold_settled(&mut storage), HoldState::Failed);
+        storage.release();
+        let receipt = storage.commit_epoch().unwrap();
+        assert_eq!(hold_settled(&mut storage), HoldState::Ready);
+        receipt.try_recv().unwrap().unwrap();
+        stage_epoch_state(&storage, &registry, 2);
+        let rejected = storage.commit_epoch().unwrap();
+        drive_until(&mut storage, |_| !rejected.is_empty());
+        assert!(rejected.try_recv().unwrap().is_err());
+        assert_epoch_state(&mut storage, &registry, 2);
+        storage.release();
+        assert!(storage.flush_blocking().is_err());
+        assert!(storage.close().is_err());
+        drop(storage);
+        assert_epoch_state(&mut LevelStorage::open(&world.0, &registry, 4).unwrap(), &registry, 1);
+    }
+
+    #[test]
+    fn gameplay_failed_complete_epoch_retries_without_later_stage() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let files = disk.clone();
+        let reopen = Box::new(move || LevelDb::open_with(files.clone(), options(4)).map_err(database_error));
+        let registry = registry();
+        let mut storage = LevelStorage::with_database_mode(reopen().unwrap(), "epoch-test".into(), true, reopen, &registry, true).unwrap();
+        stage_epoch_state(&storage, &registry, 1);
+        commit_gameplay(&mut storage);
+        disk.set_full(true);
+        stage_epoch_state(&storage, &registry, 2);
+        let failed = storage.commit_epoch().unwrap();
+        assert!(storage.flush_blocking().is_err());
+        assert!(failed.try_recv().unwrap().is_err());
+        // Later incomplete stage must survive in process and must never join
+        // the earlier complete epoch's recovery transaction.
+        stage_epoch_state(&storage, &registry, 3);
+        disk.set_full(false);
+        assert!(storage.flush_blocking().is_err(), "the later incomplete epoch must not be published by retry");
+        assert!(storage.write_failure().is_none(), "the earlier complete epoch should have recovered");
+        assert_epoch_state(&mut storage, &registry, 3);
+        assert!(storage.close().is_err());
+        drop(storage);
+        assert_epoch_state(&mut on_full_disk(&disk), &registry, 2);
+    }
+
+    #[test]
+    fn gameplay_metadata_failure_is_distinct_from_database_commit_and_can_retry() {
+        let world = TempWorld::new("gameplay-meta");
+        let registry = registry();
+        let mut storage = LevelStorage::open_gameplay(&world.0, &registry, 4).unwrap();
+        storage.write_level_data(&level_data("initial")).unwrap();
+        stage_epoch_state(&storage, &registry, 1);
+        storage.save_level_data(level_data("checkpoint")).unwrap();
+        // A directory at the temporary metadata path makes just the separate
+        // metadata write fail while the DB's native WAL can still succeed.
+        let obstruction = world.0.join("level.dat.tmp");
+        std::fs::create_dir(&obstruction).unwrap();
+        let receipt = storage.commit_epoch().unwrap();
+        assert!(storage.flush_blocking().is_err());
+        assert!(receipt.try_recv().unwrap().is_err());
+        assert!(storage.write_failure().is_some());
+        assert_epoch_state(&mut storage, &registry, 1);
+        std::fs::remove_dir(&obstruction).unwrap();
+        storage.flush_blocking().unwrap();
+        storage.close().unwrap();
+        drop(storage);
+        let mut reopened = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        assert_eq!(reopened.read_level_data().unwrap().unwrap().name, "checkpoint");
+        assert_epoch_state(&mut reopened, &registry, 1);
+    }
+
+    #[test]
+    fn gameplay_crash_reopens_only_complete_epochs() {
+        // The same test binary runs this branch in a disposable child. A real
+        // process kill skips Rust destructors and LevelStorage::close.
+        const ENV: &str = "CHORUS_GAMEPLAY_EPOCH_TEST_CHILD";
+        let registry = registry();
+        if let Some(path) = std::env::var_os(ENV) {
+            let path = PathBuf::from(path);
+            let mut storage = LevelStorage::open_gameplay(&path, &registry, 4).unwrap();
+            stage_epoch_state(&storage, &registry, 1);
+            commit_gameplay(&mut storage);
+            stage_epoch_state(&storage, &registry, 2);
+            if std::env::var_os("CHORUS_GAMEPLAY_EPOCH_TEST_COMMIT").is_some() {
+                commit_gameplay(&mut storage);
+            } else {
+                // Exercise arbitrary driver progress and reads without a
+                // save marker; no incomplete state may reach the disk.
+                storage.flush_memtable();
+                assert_epoch_state(&mut storage, &registry, 2);
+            }
+            std::fs::write(path.join("ready"), b"ready").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for commit in [false, true] {
+            let world = TempWorld::new(if commit { "epoch-crash-after" } else { "epoch-crash-before" });
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "storage::tests::gameplay_crash_reopens_only_complete_epochs", "--nocapture"]).env(ENV, &world.0);
+            command.env_remove("CHORUS_GAMEPLAY_EPOCH_TEST_COMMIT");
+            if commit {
+                command.env("CHORUS_GAMEPLAY_EPOCH_TEST_COMMIT", "1");
+            }
+            let mut child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let ready = loop {
+                if world.0.join("ready").is_file() {
+                    break true;
+                }
+                if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert!(ready, "child failed to reach the controlled crash boundary");
+            let mut reopened = LevelStorage::open(&world.0, &registry, 4).unwrap();
+            assert_epoch_state(&mut reopened, &registry, if commit { 2 } else { 1 });
+        }
+    }
 }
