@@ -51,7 +51,7 @@ bevy_platform = "0.20.1"
 futures-lite = "2.7"
 bevy_tasks = { version = "0.20.1", features = ["multi_threaded"] }
 
-bedrock = { git = "https://github.com/bedrock-crustaceans/bedrock-rs", branch = "main", features = ["network", "protocol", "auth", "form-facet", "protocol-packet-meta", "protocol-packet-dyn", "protocol-unknown", "protocol-v2259"] }
+bedrock = { git = "https://github.com/revarisdev/bedrock-rs", rev = "8916f33cfca372ec32bab0ffdc68ea04cb43bfdc", features = ["network", "protocol", "auth", "form-facet", "protocol-packet-meta", "protocol-packet-dyn", "protocol-unknown", "protocol-v2259"] }
 bevy-nethernet = "0.1"
 bevy-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb", branch = "main", features = ["zlib"] }
 # TODO: use crates.io after 4.0.0 release
@@ -107,8 +107,8 @@ libc = "0.2.191"
 
 # Fixes for lost joins, dropped players and lost disconnect reasons that no release has yet.
 [patch.crates-io]
-nethernet = { git = "https://github.com/revarisdev/nethernet", rev = "b21531b03bf72425b6301195ede8f16d5c9c96c0" }
-bevy-nethernet = { git = "https://github.com/revarisdev/nethernet", rev = "b21531b03bf72425b6301195ede8f16d5c9c96c0" }
+nethernet = { git = "https://github.com/revarisdev/nethernet", rev = "015445200056336bc55d1e88f45b7eaaef4aff32" }
+bevy-nethernet = { git = "https://github.com/revarisdev/nethernet", rev = "015445200056336bc55d1e88f45b7eaaef4aff32" }
 
 [package]
 name = "chorus"
