@@ -220,7 +220,7 @@ impl Worlds<'_, '_> {
                 warn!("not unloading a persistent custom world with actors: custom-instance actor durability is not supported");
                 return false;
             }
-            if self.dimensions.dimension(id).is_some_and(|dimension| dimension.unsaved_count() > 0) {
+            if self.dimensions.dimension(id).is_some_and(|dimension| dimension.unsaved_count() > 0 || dimension.has_pending_block_entity_swaps()) {
                 self.commands.queue(crate::save::request_checkpoint);
                 warn!("persistent world unload deferred until its dirty state has been captured; retry after checkpoint");
                 return false;
