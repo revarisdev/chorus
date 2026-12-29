@@ -19,16 +19,16 @@ pub(crate) fn save_world_with_timeout(world: &mut World, mode: SaveMode, timeout
         Some(timeout) => crate::actor::storage::finish_actor_loads_with_timeout(world, timeout),
         None => crate::actor::storage::finish_actor_loads(world),
     };
-    crate::actor::storage::save_all_actors(world);
+    let actor_snapshot_ready = crate::actor::storage::save_all_actors(world);
     world.trigger(LevelSaving);
     world.get_resource::<DefaultLevel>()?;
     match mode {
-        SaveMode::Background => Some(levels::save_levels(world)).filter(|saved| *saved > 0),
+        SaveMode::Background => Some(levels::save_levels(world)).filter(|saved| actor_snapshot_ready && *saved > 0),
         SaveMode::Blocking => {
             // Flush everything we can, but never report successful completion
             // if there are still unsaved actor lists.
             let saved = levels::save_levels_blocking(world);
-            actor_save_ready.then_some(saved)
+            (actor_save_ready && actor_snapshot_ready).then_some(saved)
         }
     }
 }
@@ -168,7 +168,9 @@ pub(crate) fn hold_saves_with_timeout(world: &mut World, timeout: Option<std::ti
     if !actors_ready {
         return false;
     }
-    crate::actor::storage::save_all_actors(world);
+    if !crate::actor::storage::save_all_actors(world) {
+        return false;
+    }
     world.trigger(LevelSaving);
     levels::save_levels(world);
     let storages = levels::level_storages(world);

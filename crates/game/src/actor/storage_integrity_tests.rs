@@ -17,7 +17,7 @@ fn store(world: &World, x: i32, actors: &[(i64, nbtx::Value)]) {
         batch.put_actor(*id, nbt).unwrap();
     }
     batch.put_chunk(DimensionType::Overworld, x, -1, &actors.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-    default_storage(world).unwrap().write_actors(batch);
+    default_storage(world).unwrap().write_actors(batch).unwrap();
 }
 
 fn tags(world: &mut World, x: i32) -> Vec<nbtx::Value> {
@@ -167,7 +167,7 @@ fn redteam_3a_a_mob_on_two_lists_of_an_old_world_is_loaded_once() {
     unload(&mut world, 1);
     let mut batch = ActorBatch::default();
     batch.put_chunk(DimensionType::Overworld, 2, -1, &[7]);
-    default_storage(&world).unwrap().write_actors(batch);
+    default_storage(&world).unwrap().write_actors(batch).unwrap();
     assert_eq!((stored(&mut world, 1), stored(&mut world, 2)), (vec![7], vec![7]));
     load_with_actors(&mut world, 1);
     load_with_actors(&mut world, 2);
@@ -189,7 +189,7 @@ fn redteam_3b_a_mob_twice_on_one_list_of_an_old_world_is_loaded_once() {
     unload(&mut world, 1);
     let mut batch = ActorBatch::default();
     batch.put_chunk(DimensionType::Overworld, 1, -1, &[7, 7]);
-    default_storage(&world).unwrap().write_actors(batch);
+    default_storage(&world).unwrap().write_actors(batch).unwrap();
     load_with_actors(&mut world, 1);
     save_all_actors(&mut world);
     assert_eq!((live(&mut world), stored(&mut world, 1)), (1, vec![7]));
@@ -476,5 +476,21 @@ fn an_unsettled_actor_list_is_not_a_successful_shutdown_or_backup_hold() {
     assert_eq!(stored(&mut world, 1), [5, 7]);
     assert!(crate::save::hold_saves(&mut world));
     assert!(crate::save::resume_saves(&mut world));
+    finish(world, directory);
+}
+
+
+#[test]
+fn a_retired_actor_database_cannot_report_a_successful_save() {
+    let (mut world, directory) = world_with_level("closed_actor_write");
+    finish_loading(&mut world);
+    mob_at(&mut world, 7, FIRST);
+    world.init_resource::<crate::save::SaveHold>();
+    levels::default_storage_mut(&mut world).unwrap().close().unwrap();
+    assert!(!save_all_actors(&mut world));
+    assert!(world.resource::<ActorLoading>().write_refused);
+    assert!(!finish_actor_loads(&mut world));
+    assert!(!crate::save::hold_saves(&mut world));
+    assert_eq!(crate::save::query_hold(&world), crate::save::SaveQuery::NotHeld);
     finish(world, directory);
 }

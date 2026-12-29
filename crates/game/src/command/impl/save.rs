@@ -25,7 +25,9 @@ pub static SAVE_COMMAND: CommandDefinition = CommandDefinition::new("save", "Sav
 .overloads(crate::overloads![[CommandParameter::enumeration("mode", MODES).optional()]]);
 
 fn save(context: &mut CommandContext) -> Result<(), CommandMessage> {
-    crate::actor::storage::save_all_actors(context.world_mut());
+    if !crate::actor::storage::save_all_actors(context.world_mut()) {
+        return Err("Actor storage refused a save; the world is not fully saved to disk".into());
+    }
     context.world_mut().trigger(crate::save::LevelSaving);
     if levels::default_level(context.world()).storage().is_none() {
         return Err("this level is not saved to disk".into());

@@ -107,6 +107,7 @@ pub struct ActorLoading {
     requested: HashSet<ChunkAddress>,
     waiting_saves: HashMap<ChunkAddress, WaitingSave>,
     retry: HashMap<ChunkAddress, (Instant, Duration)>,
+    write_refused: bool,
     sink: Sender<EntitiesResult>,
     replies: Receiver<EntitiesResult>,
 }
@@ -120,6 +121,7 @@ impl Default for ActorLoading {
             requested: HashSet::new(),
             waiting_saves: HashMap::new(),
             retry: HashMap::new(),
+            write_refused: false,
             sink,
             replies,
         }
@@ -269,6 +271,18 @@ fn request_actors(world: &mut World, storage: &StorageHandle, chunk: ChunkAddres
     }
 }
 
+fn queue_actor_write(world: &mut World, storage: &StorageHandle, batch: ActorBatch) -> bool {
+    match storage.write_actors(batch) {
+        Ok(()) => true,
+        Err(err) => {
+            world.init_resource::<ActorLoading>();
+            world.resource_mut::<ActorLoading>().write_refused = true;
+            error!("actor save was refused by the storage queue; durable actor completion unavailable: {err}");
+            false
+        }
+    }
+}
+
 fn spawn_stored_actors(world: &mut World, storage: &StorageHandle) {
     let replies: Vec<EntitiesResult> = world.resource::<ActorLoading>().replies.try_iter().collect();
     let mut known_keys: Option<HashSet<i64>> = None;
@@ -296,7 +310,7 @@ fn spawn_stored_actors(world: &mut World, storage: &StorageHandle) {
             let mut seen = HashSet::new();
             ids.retain(|id| seen.insert(*id));
             batch.put_chunk(dimension, x, z, &ids);
-            storage.write_actors(batch);
+            queue_actor_write(world, storage, batch);
             if awaits_actors(world, chunk) {
                 world.resource_mut::<ActorLoading>().push(chunk);
             }
@@ -345,7 +359,7 @@ fn spawn_actors(world: &mut World, storage: &StorageHandle, chunk: ChunkAddress,
     if repair && let Some(dim) = chunk.storage_dimension() {
         let mut batch = ActorBatch::default();
         batch.put_chunk(dim, chunk.x, chunk.z, &original_ids);
-        storage.write_actors(batch);
+        queue_actor_write(world, storage, batch);
     }
     world.resource_mut::<UnlistedActors>().0.retain(|entity| !spawned.iter().any(|actor| actor.entity == *entity));
     chunk_actors_mut(world, chunk, |actors| {
@@ -516,7 +530,7 @@ pub fn save_unloaded_actors(world: &mut World) {
         }
     }
     save_loaded_chunks(world, &mut batch, if sync_items { Snapshot::ItemsAndMoves } else { Snapshot::Moves });
-    storage.write_actors(batch);
+    queue_actor_write(world, &storage, batch);
     if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() {
         crossed.0.clear();
     }
@@ -547,7 +561,7 @@ pub(crate) fn finish_actor_loads_with_timeout(world: &mut World, timeout: Durati
         spawn_stored_actors(world, &storage);
         let loading = world.resource::<ActorLoading>();
         if loading.is_empty() {
-            return true;
+            return !loading.write_refused;
         }
         if started.elapsed() >= timeout {
             error!("incomplete actor save: {} active requests, {} retrying lists, {} staged batches; no durable completion", loading.requested.len(), loading.retry.len(), loading.waiting_saves.len());
@@ -564,16 +578,17 @@ pub(crate) fn finish_actor_loads_with_timeout(world: &mut World, timeout: Durati
     }
 }
 
-pub fn save_all_actors(world: &mut World) {
-    let Some(storage) = default_storage(world) else { return };
+pub fn save_all_actors(world: &mut World) -> bool {
+    let Some(storage) = default_storage(world) else { return true };
     save_unloaded_actors(world);
     list_actors(world);
     let mut batch = ActorBatch::default();
     save_loaded_chunks(world, &mut batch, Snapshot::All);
-    storage.write_actors(batch);
+    queue_actor_write(world, &storage, batch);
     if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() {
         crossed.0.clear();
     }
+    !world.resource::<ActorLoading>().write_refused
 }
 
 pub fn chunk_actor_systems() -> ScheduleConfigs<ScheduleSystem> {
