@@ -105,6 +105,7 @@ pub enum StartupStage {
 impl Plugin for Registry {
     fn build(&self, app: &mut App) {
         app.init_resource::<crate::save::SaveHold>();
+        app.init_resource::<crate::save::CheckpointRequests>();
         Scheduler::register::<SpawnSearchTask, _>(app.world_mut(), Priority::Background, search_spawn);
         Scheduler::register::<PollGenerationTask, _>(app.world_mut(), Priority::Background, Level::poll_generation);
         Scheduler::register::<ReleaseGenerationTask, _>(app.world_mut(), Priority::Background, Level::release_generation);
@@ -122,7 +123,8 @@ impl Plugin for Registry {
         .configure_sets(Startup, (StartupStage::Open, StartupStage::Dimensions, StartupStage::Defaults).chain())
         .add_systems(Update, Level::queue_poll_generation)
         .add_systems(Receive, crate::server::pregen::Pregen::run.after(crate::server::Server::start_tick).in_set(ReceiveStage::Start))
-        .add_systems(Finish, (sync_current_tick, autosave, flush_memtables, OpenStorages::wake_tasks).chain().in_set(FinishStage::End));
+        .add_systems(Finish, (sync_current_tick, autosave, crate::save::process_checkpoint_requests, flush_memtables, OpenStorages::wake_tasks)
+            .chain().in_set(FinishStage::End).after(crate::level::block_entity::BlockEntitySystems::Refresh));
     }
 }
 
@@ -160,7 +162,7 @@ fn autosave(world: &mut World, mut last: Local<Option<Instant>>) {
 pub fn open_level(mut commands: Commands, registry: Res<BlockRegistry>, settings: Res<LevelConfig>, seed_parser: Res<SeedParser>) {
     let path = Path::new(WORLDS_DIRECTORY).join(&settings.name);
     let seed = settings.seed.parse_with(seed_parser.0);
-    let (mut level, state) = Level::try_open(&path, &settings.name, seed, &registry, settings.database.compression).unwrap_or_else(|err| {
+    let (mut level, state) = Level::try_open_gameplay(&path, &settings.name, seed, &registry, settings.database.compression).unwrap_or_else(|err| {
         error!("cannot open the world at {}: {err}", path.display());
         chorus_server::logger::flush();
         crate::console::shutdown();
@@ -245,7 +247,10 @@ pub fn add_default_dimensions(world: &mut World) {
     let level = levels::default_level(world);
     let _tag = tracing::info_span!("level").entered();
     info!("\"{}\" spawn at {}", level.name, level.spawn);
-    level.save_level_data(levels::default_state(world));
+    if let Err(err) = levels::save_level_data_blocking(world, entity) {
+        error!("initial level metadata could not be saved; refusing to start gameplay: {err}");
+        world.write_message(AppExit::error());
+    }
 }
 
 struct SpawnSearchTask;

@@ -5,7 +5,7 @@ use crate::item::item_data::ItemData;
 use crate::item::item_stack::ItemStack;
 use crate::level::DimensionId;
 use crate::level::player_data::{PlayerData, StoredItem, StoredSlot, StoredSpawn, StoredVitals};
-use crate::level::storage::{PlayerRead, StorageError, StorageHandle};
+use crate::level::storage::{PlayerRead, StorageError, StorageHandle, StorageResult};
 use crate::level::{DefaultLevel, DimensionAccess, Dimensions, Level, LevelStates, Levels};
 use crate::network::handler::play::PlayerConnectionChanged;
 use crate::network::handler::setup::on_enter_setup;
@@ -26,7 +26,7 @@ use crate::save::LevelSaving;
 use crate::schedule::{Finish, FinishStage, Receive, ReceiveStage};
 use bevy_app::{App, Plugin};
 use bevy_ecs::message::MessageReader;
-use bevy_ecs::prelude::{Add, Commands, Component, Entity, EntityRef, Has, Local, On, Query, Res, Resource};
+use bevy_ecs::prelude::{Add, Commands, Component, Entity, EntityRef, Has, Local, On, Query, Res, ResMut, Resource};
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::EntityCommands;
 
@@ -37,7 +37,7 @@ use tracing::{error, warn};
 
 struct PersistentComponent {
     key: &'static str,
-    save: fn(EntityRef) -> Option<nbtx::Value>,
+    save: fn(EntityRef) -> StorageResult<Option<nbtx::Value>>,
     load: fn(&mut EntityCommands, nbtx::Value),
 }
 
@@ -45,14 +45,27 @@ struct PersistentComponent {
 pub struct PersistentComponents(Vec<PersistentComponent>);
 
 impl PersistentComponents {
+    fn save_checked(&self, entity: EntityRef) -> StorageResult<nbtx::Compound> {
+        // Keep plugin data belonging to components not registered on this boot.
+        let mut out = entity.get::<JoinData>().and_then(|data| data.0.as_ref()).map(|data| data.components.clone()).unwrap_or_default();
+        for component in &self.0 {
+            out.shift_remove(component.key.as_bytes());
+            if let Some(value) = (component.save)(entity)? {
+                out.insert(component.key.into(), value);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
     fn save(&self, entity: EntityRef) -> nbtx::Compound {
-        self.0.iter().filter_map(|component| (component.save)(entity).map(|value| (component.key.into(), value))).collect()
+        self.save_checked(entity).unwrap()
     }
 }
 
-fn save_component<C: Component + for<'f> Facet<'f>>(entity: EntityRef) -> Option<nbtx::Value> {
-    let component = entity.get::<C>()?;
-    nbtx::to_value(component).inspect_err(|err| error!("failed to save {}: {err}", std::any::type_name::<C>())).ok()
+fn save_component<C: Component + for<'f> Facet<'f>>(entity: EntityRef) -> StorageResult<Option<nbtx::Value>> {
+    let Some(component) = entity.get::<C>() else { return Ok(None) };
+    nbtx::to_value(component).map(Some).map_err(|err| StorageError::Database(format!("failed to encode {}: {err}", std::any::type_name::<C>())))
 }
 
 fn load_component<C: Component + for<'f> Facet<'f>>(commands: &mut EntityCommands, value: nbtx::Value) {
@@ -141,13 +154,22 @@ impl PlayerPrefetch {
 }
 
 impl JoinState {
-    pub fn for_player(identity: &PlayerIdentity, read: Option<PlayerRead>, level: &Level, dimensions: &dyn DimensionAccess, items: &ItemRegistry, default_gamemode: Gamemode) -> Self {
-        let stored = stored_data(level, identity, read);
+    pub fn for_player(identity: &PlayerIdentity, read: Option<PlayerRead>, level: &Level, dimensions: &dyn DimensionAccess, items: &ItemRegistry, default_gamemode: Gamemode) -> StorageResult<Self> {
+        let stored = stored_data(level, identity, read)?;
+        if let Some(data) = &stored
+            && level.storage().is_some_and(|storage| storage.is_gameplay())
+        {
+            for slot in data.inventory.iter().chain(&data.armor).chain(&data.offhand).chain(&data.ender_chest) {
+                if items.get(&slot.item.name).is_none() {
+                    return Err(StorageError::Database(format!("unregistered saved item {}; refusing to replace player data", slot.item.name)));
+                }
+            }
+        }
         let mut state = stored
             .as_ref()
             .map_or_else(|| Self::fresh(level, default_gamemode), |data| Self::restore(data, items, level, dimensions));
         state.data = JoinData(stored);
-        state
+        Ok(state)
     }
 
     fn world_spawn(level: &Level) -> Vec3 {
@@ -199,15 +221,10 @@ impl JoinState {
     }
 }
 
-fn stored_data(level: &Level, identity: &PlayerIdentity, read: Option<PlayerRead>) -> Option<PlayerData> {
-    let storage = level.storage()?;
-    match read?.and_then(|bytes| storage.decode_player(&identity.uuid().to_string(), bytes)) {
-        Ok(data) => data,
-        Err(err) => {
-            error!("failed to load the data of {}: {err}", identity.name());
-            None
-        }
-    }
+fn stored_data(level: &Level, identity: &PlayerIdentity, read: Option<PlayerRead>) -> StorageResult<Option<PlayerData>> {
+    let Some(storage) = level.storage() else { return Ok(None) };
+    let read = read.ok_or(StorageError::Malformed("missing player read"))?;
+    storage.decode_player(&identity.uuid().to_string(), read?)
 }
 
 pub fn restore_slots(slots: &[StoredSlot], inventory: &mut Inventory, items: &ItemRegistry, resolve: &dyn Fn(&nbtx::Compound) -> Option<i32>) {
@@ -349,7 +366,7 @@ struct Context<'a> {
     components: Option<&'a PersistentComponents>,
 }
 
-fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn): Snapshotted, context: &Context) -> PlayerData {
+fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn): Snapshotted, context: &Context) -> StorageResult<PlayerData> {
     let Context {
         items,
         blocks,
@@ -357,6 +374,16 @@ fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inve
         dimensions,
         components,
     } = *context;
+    for stack in inventory.main().slots().iter().chain(inventory.armor().slots()).chain(inventory.offhand().slots()).chain(inventory.ui().slots()).chain(ender_chest.into_iter().flat_map(|chest| chest.0.slots())) {
+        if !stack.is_empty() && (items.identifier(stack.id).is_none() || stack.count > i8::MAX as u16) {
+            return Err(StorageError::Malformed("unserializable player inventory"));
+        }
+    }
+    let persisted_components = if let Some(registered) = components {
+        registered.save_checked(entity)?
+    } else {
+        entity.get::<JoinData>().and_then(|data| data.0.as_ref()).map(|data| data.components.clone()).unwrap_or_default()
+    };
     let respawned = Hunger::default();
     let hunger = if dead { Some(&respawned) } else { hunger };
     let (position, dimension) = if dead {
@@ -365,7 +392,7 @@ fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inve
     } else {
         (transform.position, *dimension)
     };
-    PlayerData {
+    Ok(PlayerData {
         position: Some(position),
         rotation: transform.rotation,
         dimension: dimension.0,
@@ -384,24 +411,38 @@ fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inve
         spawn: spawn.copied().map(StoredSpawn::from),
         effects: effects.to_stored(),
         experience: experience.to_stored(),
-        components: components.map(|registered| registered.save(entity)).unwrap_or_default(),
-    }
+        components: persisted_components,
+    })
 }
 
-fn store(storage: &StorageHandle, identity: &PlayerIdentity, data: &PlayerData) {
-    if let Err(err) = storage.save_player(&identity.uuid().to_string(), data) {
-        error!("failed to save the data of {}: {err}", identity.name());
+#[derive(Resource, Default)]
+pub(crate) struct PlayerCapture {
+    pub attempt_failed: bool,
+    // A disconnected snapshot cannot be reconstructed from a despawned entity.
+    // Block publication and re-admission instead of replacing it with stale data.
+    pub retired_failed: std::collections::HashSet<uuid::Uuid>,
+}
+
+fn store(storage: &StorageHandle, identity: &PlayerIdentity, data: StorageResult<PlayerData>) -> bool {
+    match data.and_then(|data| storage.save_player(&identity.uuid().to_string(), &data)) {
+        Ok(()) => true,
+        Err(err) => {
+            error!("failed to save the data of {}: {err}", identity.name());
+            false
+        }
     }
 }
 
 pub fn save_players(
     _: On<LevelSaving>,
     players: Query<Persisted>,
+    live: Query<Entity, (bevy_ecs::prelude::With<Player>, bevy_ecs::prelude::With<PlayerIdentity>)>,
     levels: Levels,
     dimensions: Dimensions,
     items: Res<ItemRegistry>,
     blocks: Res<BlockRegistry>,
     components: Option<Res<PersistentComponents>>,
+    mut capture: Option<ResMut<PlayerCapture>>,
 ) {
     let Some(storage) = levels.default().storage() else { return };
     let context = Context {
@@ -411,17 +452,25 @@ pub fn save_players(
         dimensions: &dimensions,
         components: components.as_deref(),
     };
+    if live.iter().any(|entity| players.get(entity).is_err())
+        && let Some(capture) = capture.as_deref_mut()
+    {
+        error!("a live player could not be captured");
+        capture.attempt_failed = true;
+    }
     for (entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn) in &players {
-        store(
+        if !store(
             storage,
             identity,
-            &snapshot(
+            snapshot(
                 entity,
                 dead,
                 (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn),
                 &context,
             ),
-        );
+        ) && let Some(capture) = capture.as_deref_mut() {
+            capture.attempt_failed = true;
+        }
     }
 }
 
@@ -430,6 +479,7 @@ pub struct PlayerPersistencePlugin;
 impl Plugin for PlayerPersistencePlugin {
     fn build(&self, app: &mut App) {
         app.register_persistent::<EnchantSeed>(ENCHANT_SEED_KEY);
+        app.init_resource::<PlayerCapture>();
         app.add_observer(save_players)
             .add_observer(prefetch_player)
             .add_systems(Receive, restore_joining_players.in_set(ReceiveStage::Connect).before(on_enter_setup));
@@ -456,12 +506,17 @@ fn restore_joining_players(
     dimensions: Dimensions,
     items: Res<ItemRegistry>,
     states: LevelStates,
+    capture: Option<Res<PlayerCapture>>,
     mut commands: Commands,
 ) {
     let default_gamemode = Gamemode::from_id(states.default().default_gamemode).unwrap_or_default();
     waiting.extend(changes.read().filter(|change| change.to == SessionState::Setup).map(|change| change.entity));
     waiting.retain(|&entity| {
         let Ok((identity, prefetch)) = joining.get(entity) else { return false };
+        if capture.as_ref().is_some_and(|capture| capture.retired_failed.contains(&identity.uuid())) {
+            commands.entity(entity).kick(UNREADABLE_DATA_MESSAGE);
+            return false;
+        }
         let read = match (levels.default().storage(), prefetch) {
             (None, _) => None,
             (Some(storage), None) => {
@@ -478,8 +533,13 @@ fn restore_joining_players(
                 read => read,
             },
         };
-        let state = JoinState::for_player(identity, read, levels.default(), &dimensions, &items, default_gamemode);
-        commands.entity(entity).remove::<PlayerPrefetch>().insert(state);
+        match JoinState::for_player(identity, read, levels.default(), &dimensions, &items, default_gamemode) {
+            Ok(state) => { commands.entity(entity).remove::<PlayerPrefetch>().insert(state); }
+            Err(err) => {
+                error!("turning {} away, their data could not be decoded: {err}", identity.name());
+                commands.entity(entity).kick(UNREADABLE_DATA_MESSAGE);
+            }
+        }
         false
     });
 }
@@ -487,11 +547,13 @@ fn restore_joining_players(
 pub fn save_quitting_players(
     mut quits: MessageReader<PlayerConnectionChanged>,
     players: Query<Persisted>,
+    identities: Query<&PlayerIdentity>,
     levels: Levels,
     dimensions: Dimensions,
     items: Res<ItemRegistry>,
     blocks: Res<BlockRegistry>,
     components: Option<Res<PersistentComponents>>,
+    mut capture: Option<ResMut<PlayerCapture>>,
 ) {
     let Some(storage) = levels.default().storage() else { return };
     let context = Context {
@@ -504,16 +566,21 @@ pub fn save_quitting_players(
     for message in quits.read() {
         let PlayerConnectionChanged::Quit { entity, .. } = message else { continue };
         if let Ok((entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn)) = players.get(*entity) {
-            store(
+            if !store(
                 storage,
                 identity,
-                &snapshot(
+                snapshot(
                     entity,
                     dead,
                     (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn),
                     &context,
                 ),
-            );
+            ) && let Some(capture) = capture.as_deref_mut() {
+                capture.retired_failed.insert(identity.uuid());
+            }
+        } else if let (Ok(identity), Some(capture)) = (identities.get(*entity), capture.as_deref_mut()) {
+            error!("quitting player {} was missing required snapshot state", identity.name());
+            capture.retired_failed.insert(identity.uuid());
         }
     }
 }
@@ -613,7 +680,7 @@ mod tests {
     fn join(world: &mut World, identity: &PlayerIdentity, gamemode: Gamemode) -> JoinState {
         let read = fetch(world, identity);
         let (level, dimension) = (levels::default_level(world), levels::dimension(world, DimensionId(0)).unwrap());
-        JoinState::for_player(identity, Some(read), level, dimension, world.resource::<ItemRegistry>(), gamemode)
+        JoinState::for_player(identity, Some(read), level, dimension, world.resource::<ItemRegistry>(), gamemode).unwrap()
     }
 
     #[test]
@@ -1028,8 +1095,8 @@ mod tests {
             None,
         );
 
-        let alive = snapshot(player, false, components, &context);
-        let dead = snapshot(player, true, components, &context);
+        let alive = snapshot(player, false, components, &context).unwrap();
+        let dead = snapshot(player, true, components, &context).unwrap();
 
         assert_eq!(alive.position, Some(transform.position));
         assert!(dead.position.is_some_and(|position| position.y > 0.0));

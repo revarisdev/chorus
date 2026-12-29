@@ -108,6 +108,7 @@ pub struct ActorLoading {
     waiting_saves: HashMap<ChunkAddress, WaitingSave>,
     retry: HashMap<ChunkAddress, (Instant, Duration)>,
     write_refused: bool,
+    unload_encode_failed: bool,
     sink: Sender<EntitiesResult>,
     replies: Receiver<EntitiesResult>,
 }
@@ -122,6 +123,7 @@ impl Default for ActorLoading {
             waiting_saves: HashMap::new(),
             retry: HashMap::new(),
             write_refused: false,
+            unload_encode_failed: false,
             sink,
             replies,
         }
@@ -396,7 +398,8 @@ fn is_item_or_gone(world: &World, id: Entity, persisted: bool) -> bool {
     }
 }
 
-fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch, snapshot: Snapshot) -> Vec<i64> {
+fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch, snapshot: Snapshot) -> (Vec<i64>, bool) {
+    let mut encoded = true;
     let mut ids = actors.unknown().to_vec();
     actors.retain_mut(|actor| {
         let previous = actor.stored_id;
@@ -409,7 +412,10 @@ fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch,
         }
         match write_actor(world, actor.entity, batch) {
             Some(Ok(id)) => actor.stored_id = Some(id),
-            Some(Err(err)) => error!("failed to save actor {:?}: {err}", actor.entity),
+            Some(Err(err)) => {
+                error!("failed to save actor {:?}: {err}", actor.entity);
+                encoded = false;
+            }
             None if settle => actor.stored_id = None,
             None => {}
         }
@@ -422,7 +428,7 @@ fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch,
         actor.stored_id.is_some() || world.entities().contains(actor.entity)
     });
     actors.finish_saving();
-    ids
+    (ids, encoded)
 }
 
 fn write_actor(world: &World, entity: Entity, batch: &mut ActorBatch) -> Option<StorageResult<i64>> {
@@ -441,7 +447,8 @@ fn write_actor(world: &World, entity: Entity, batch: &mut ActorBatch) -> Option<
     Some(encode())
 }
 
-fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, snapshot: Snapshot) {
+fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, snapshot: Snapshot) -> bool {
+    let mut encoded = true;
     let chunks: Vec<ChunkAddress> = levels::dimensions(world).into_iter().flat_map(|dimension| {
             let id = dimension.id();
             dimension
@@ -461,8 +468,8 @@ fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, snapshot: Snaps
         let Some(dimension) = chunk.storage_dimension() else { continue };
         let Some(mut actors) = chunk_actors_mut(world, chunk, std::mem::take) else { continue };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_actors(world, &mut actors, batch, snapshot)));
-        let ids = match result {
-            Ok(ids) => ids,
+        let (ids, success) = match result {
+            Ok(result) => result,
             Err(payload) => {
                 chunk_actors_mut(world, chunk, |held| *held = actors);
                 std::panic::resume_unwind(payload);
@@ -470,7 +477,9 @@ fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, snapshot: Snaps
         };
         batch.put_chunk(dimension, chunk.x, chunk.z, &ids);
         chunk_actors_mut(world, chunk, |held| *held = actors);
+        encoded &= success;
     }
+    encoded
 }
 
 pub fn save_unloaded_actors(world: &mut World) {
@@ -513,11 +522,20 @@ pub fn save_unloaded_actors(world: &mut World) {
     for (chunk, actors) in &mut unloaded {
         if let Some(dimension) = chunk.storage_dimension() {
             if actors.needs_save() {
-                let ids = write_actors(world, actors, &mut batch, Snapshot::All);
+                let (ids, success) = write_actors(world, actors, &mut batch, Snapshot::All);
+                if !success {
+                    // A retiring list is about to leave ECS ownership. Do not
+                    // allow a later epoch to publish an incomplete capture.
+                    world.resource_mut::<ActorLoading>().unload_encode_failed = true;
+                }
                 batch.put_chunk(dimension, chunk.x, chunk.z, &ids);
             } else if !actors.is_loaded() && !actors.is_empty() {
                 let mut waiting = world.resource_mut::<ActorLoading>().waiting_saves.remove(chunk).unwrap_or_default();
-                waiting.ids.extend(write_actors(world, actors, &mut waiting.batch, Snapshot::All));
+                let (ids, success) = write_actors(world, actors, &mut waiting.batch, Snapshot::All);
+                if !success {
+                    world.resource_mut::<ActorLoading>().unload_encode_failed = true;
+                }
+                waiting.ids.extend(ids);
                 let mut loading = world.resource_mut::<ActorLoading>();
                 loading.waiting_saves.insert(*chunk, waiting);
                 loading.request(&storage, dimension, *chunk);
@@ -561,7 +579,7 @@ pub(crate) fn finish_actor_loads_with_timeout(world: &mut World, timeout: Durati
         spawn_stored_actors(world, &storage);
         let loading = world.resource::<ActorLoading>();
         if loading.is_empty() {
-            return !loading.write_refused;
+            return !loading.write_refused && !loading.unload_encode_failed;
         }
         if started.elapsed() >= timeout {
             error!("incomplete actor save: {} active requests, {} retrying lists, {} staged batches; no durable completion", loading.requested.len(), loading.retry.len(), loading.waiting_saves.len());
@@ -583,12 +601,36 @@ pub fn save_all_actors(world: &mut World) -> bool {
     save_unloaded_actors(world);
     list_actors(world);
     let mut batch = ActorBatch::default();
-    save_loaded_chunks(world, &mut batch, Snapshot::All);
+    let encoded = save_loaded_chunks(world, &mut batch, Snapshot::All);
     queue_actor_write(world, &storage, batch);
     if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() {
         crossed.0.clear();
     }
-    !world.resource::<ActorLoading>().write_refused
+    let loading = world.resource::<ActorLoading>();
+    encoded && !loading.write_refused && !loading.unload_encode_failed
+}
+
+// Non-blocking preflight for the end-of-tick checkpoint. A live actor in an
+// unread list, an unresolved retirement or a never-listed actor cannot be
+// omitted from a complete gameplay snapshot.
+pub(crate) fn checkpoint_ready(world: &mut World) -> bool {
+    let Some(storage) = default_storage(world) else { return true };
+    if !storage.is_gameplay() { return true }
+    list_actors(world);
+    save_unloaded_actors(world);
+    load_chunk_actors(world);
+    list_actors(world);
+    let loading = world.resource::<ActorLoading>();
+    if loading.write_refused || loading.unload_encode_failed || !loading.waiting_saves.is_empty() {
+        return false;
+    }
+    if world.resource::<UnlistedActors>().0.iter().any(|&entity| ChunkAddress::of(world, entity).is_some_and(|address| address.storage_dimension().is_some())) {
+        return false;
+    }
+    !levels::dimensions(world).into_iter()
+        .filter(|dim| DimensionType::from_id(dim.id().0).is_some())
+        .flat_map(|dim| dim.loaded_chunks())
+        .any(|(_, chunk)| !chunk.actors().is_loaded() && !chunk.actors().is_empty())
 }
 
 pub fn chunk_actor_systems() -> ScheduleConfigs<ScheduleSystem> {

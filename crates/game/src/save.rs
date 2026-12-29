@@ -1,8 +1,12 @@
-use crate::level::storage::{HoldState, LevelStorage, StorageHandle};
+use crate::level::storage::{HoldState, LevelStorage, StorageError, StorageHandle, StorageResult};
 use crate::level::{DefaultLevel, OpenStorages, levels};
 use bevy_ecs::prelude::{Event, Resource, World};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use crossbeam_channel::{Receiver, TryRecvError};
+use tracing::{error, info, warn};
+use crate::player::persistence::PlayerCapture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveMode {
@@ -14,7 +18,38 @@ pub fn save_world(world: &mut World, mode: SaveMode) -> Option<usize> {
     save_world_with_timeout(world, mode, None)
 }
 
-pub(crate) fn save_world_with_timeout(world: &mut World, mode: SaveMode, timeout: Option<std::time::Duration>) -> Option<usize> {
+pub(crate) fn save_world_with_timeout(world: &mut World, mode: SaveMode, timeout: Option<Duration>) -> Option<usize> {
+    if gameplay_mode(world) {
+        if mode == SaveMode::Background {
+            request_checkpoint(world);
+            return None;
+        }
+        let actors_ready = match timeout {
+            Some(timeout) => crate::actor::storage::finish_actor_loads_with_timeout(world, timeout),
+            None => crate::actor::storage::finish_actor_loads(world),
+        };
+        if !actors_ready {
+            error!("shutdown checkpoint incomplete: actor state unavailable; previous durable epoch retained");
+            return None;
+        }
+        let result = capture_epoch(world).and_then(|mut epoch| {
+            levels::flush_levels(world)?;
+            match epoch.poll() {
+                Some(Ok(())) => Ok(epoch.saved),
+                Some(Err(err)) => Err(StorageError::Database(err)),
+                None => Err(StorageError::Database("checkpoint completion not acknowledged".into())),
+            }
+        });
+        return match result {
+            Ok(saved) => Some(saved),
+            Err(err) => {
+                error!("shutdown checkpoint incomplete: {err}");
+                None
+            }
+        };
+    }
+    // Legacy/direct storage, including isolated library tests, retains the
+    // existing behavior. It does not advertise gameplay-epoch guarantees.
     let actor_save_ready = mode != SaveMode::Blocking || match timeout {
         Some(timeout) => crate::actor::storage::finish_actor_loads_with_timeout(world, timeout),
         None => crate::actor::storage::finish_actor_loads(world),
@@ -29,6 +64,157 @@ pub(crate) fn save_world_with_timeout(world: &mut World, mode: SaveMode, timeout
             // if there are still unsaved actor lists.
             let saved = levels::save_levels_blocking(world);
             (actor_save_ready && actor_snapshot_ready).then_some(saved)
+        }
+    }
+}
+
+pub(crate) fn gameplay_mode(world: &World) -> bool {
+    let Some(default) = world.get_resource::<DefaultLevel>() else { return false };
+    world.get::<crate::level::Level>(default.0).and_then(|level| level.storage()).is_some_and(|storage| storage.is_gameplay())
+}
+
+struct EpochReceipt {
+    path: PathBuf,
+    reply: Receiver<StorageResult<()>>,
+    result: Option<Result<(), String>>,
+}
+
+struct Epoch {
+    saved: usize,
+    receipts: Vec<EpochReceipt>,
+}
+
+impl Epoch {
+    fn poll(&mut self) -> Option<Result<(), String>> {
+        let mut complete = true;
+        let mut failure = None;
+        for receipt in &mut self.receipts {
+            if receipt.result.is_none() {
+                receipt.result = match receipt.reply.try_recv() {
+                    Ok(result) => Some(result.map_err(|err| format!("{}: {err}", receipt.path.display()))),
+                    Err(TryRecvError::Disconnected) => Some(Err(format!("{}: checkpoint acknowledgement lost", receipt.path.display()))),
+                    Err(TryRecvError::Empty) => None,
+                };
+            }
+            match &receipt.result {
+                Some(Ok(())) => {}
+                Some(Err(err)) => { failure.get_or_insert_with(|| err.clone()); }
+                None => complete = false,
+            }
+        }
+        if complete { Some(failure.map_or(Ok(()), Err)) } else { None }
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct CheckpointRequests {
+    wanted: bool,
+    retry_at: Option<Instant>,
+    pending: Option<Epoch>,
+}
+
+pub(crate) fn request_checkpoint(world: &mut World) {
+    world.init_resource::<CheckpointRequests>();
+    world.resource_mut::<CheckpointRequests>().wanted = true;
+}
+
+// All built-in gameplay writes on this storage are staged. Only this complete
+// end-of-tick capture can publish them. No gameplay system runs between the
+// actor, player and terrain captures and the commit marker.
+fn capture_epoch(world: &mut World) -> StorageResult<Epoch> {
+    if !crate::actor::storage::checkpoint_ready(world) {
+        return Err(StorageError::Database("actor membership or retired actor state not ready".into()));
+    }
+    world.init_resource::<PlayerCapture>();
+    {
+        let mut capture = world.resource_mut::<PlayerCapture>();
+        if !capture.retired_failed.is_empty() {
+            return Err(StorageError::Database("unresolved disconnected player capture".into()));
+        }
+        capture.attempt_failed = false;
+    }
+    let saved = levels::capture_levels(world)?;
+    if !crate::actor::storage::save_all_actors(world) {
+        return Err(StorageError::Database("actor snapshot incomplete".into()));
+    }
+    world.trigger(LevelSaving);
+    if world.resource::<PlayerCapture>().attempt_failed {
+        return Err(StorageError::Database("player snapshot incomplete".into()));
+    }
+    levels::capture_level_data(world)?;
+    // Include retained storage handles for an unloaded world as well as
+    // ordinary live levels. Atomicity applies to each database, not across
+    // multiple worlds, external plugin storage or the separate metadata file.
+    let handles: Vec<_> = world.get_resource::<OpenStorages>()
+        .map(|open| open.iter().filter(|storage| storage.is_gameplay()).map(|storage| storage.handle().clone()).collect())
+        .unwrap_or_default();
+    if handles.is_empty() {
+        return Err(StorageError::Malformed("gameplay storage"));
+    }
+    if handles.len() > 1 {
+        warn!("checkpoint includes separate world databases; no cross-database transaction is guaranteed");
+    }
+    let mut receipts = Vec::new();
+    for storage in handles {
+        receipts.push(EpochReceipt { path: storage.path().to_owned(), reply: storage.commit_epoch()?, result: None });
+    }
+    Ok(Epoch { saved, receipts })
+}
+
+pub(crate) fn process_checkpoint_requests(world: &mut World) {
+    if !gameplay_mode(world) { return }
+    world.init_resource::<CheckpointRequests>();
+    if let Some(mut pending) = world.resource_mut::<CheckpointRequests>().pending.take() {
+        match pending.poll() {
+            Some(Ok(())) => info!("checkpoint committed: {} dirty chunks; actor and player capture complete", pending.saved),
+            Some(Err(err)) => {
+                error!("checkpoint failed: {err}");
+                request_checkpoint(world);
+            }
+            None => {
+                world.resource_mut::<CheckpointRequests>().pending = Some(pending);
+                return;
+            }
+        }
+    }
+    if world.get_resource::<SaveHold>().is_some_and(|hold| hold.held.is_some()) {
+        return;
+    }
+    let pressured = world.get_resource::<OpenStorages>().is_some_and(|open| open.iter().any(|storage| storage.handle().needs_checkpoint()));
+    let hold_requested = world.get_resource::<SaveHold>().and_then(|hold| hold.requested);
+    if !pressured && hold_requested.is_none() && !world.resource::<CheckpointRequests>().wanted {
+        return;
+    }
+    let now = Instant::now();
+    if world.resource::<CheckpointRequests>().retry_at.is_some_and(|at| now < at) {
+        return;
+    }
+    world.resource_mut::<CheckpointRequests>().retry_at = Some(now + Duration::from_millis(250));
+    match capture_epoch(world) {
+        Ok(epoch) => {
+            world.resource_mut::<CheckpointRequests>().wanted = false;
+            if hold_requested.is_some() {
+                begin_hold(world, Some(epoch));
+            } else {
+                world.resource_mut::<CheckpointRequests>().pending = Some(epoch);
+            }
+        }
+        Err(err) => {
+            // Keep staged data and retry only at bounded cadence; no marker
+            // was submitted by a failed serialization/actor/player capture.
+            if let Some(started) = hold_requested {
+                if now.duration_since(started) >= Duration::from_secs(10) {
+                    let mut hold = world.resource_mut::<SaveHold>();
+                    hold.requested = None;
+                    hold.failure = Some(err.to_string());
+                    error!("checkpoint hold failed: {err}");
+                }
+            }
+            if world.resource::<CheckpointRequests>().wanted {
+                // Report each failure without flooding the tick log.
+                warn!("checkpoint deferred: {err}");
+                world.resource_mut::<CheckpointRequests>().retry_at = Some(now + Duration::from_secs(2));
+            }
         }
     }
 }
@@ -61,17 +247,20 @@ pub enum SaveQuery {
 #[derive(Resource, Default)]
 pub struct SaveHold {
     holds: u64,
+    requested: Option<Instant>,
+    failure: Option<String>,
     held: Option<Hold>,
 }
 
 struct Hold {
     storages: Vec<Arc<StorageHandle>>,
     tickets: Vec<Option<Result<Vec<SavedFile>, String>>>,
+    epoch: Option<Mutex<Epoch>>,
 }
 
 impl SaveHold {
     pub fn is_held(&self) -> bool {
-        self.held.is_some()
+        self.requested.is_some() || self.held.is_some()
     }
 
     pub fn defer(&mut self) -> Option<SaveTicket> {
@@ -109,7 +298,18 @@ impl SaveHold {
     }
 
     pub fn query(&self, open: &OpenStorages) -> SaveQuery {
-        let Some(hold) = &self.held else { return SaveQuery::NotHeld };
+        let Some(hold) = &self.held else {
+            return if self.requested.is_some() { SaveQuery::Saving }
+            else if let Some(error) = &self.failure { SaveQuery::Failed(error.clone()) }
+            else { SaveQuery::NotHeld };
+        };
+        if let Some(epoch) = &hold.epoch {
+            match epoch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll() {
+                Some(Ok(())) => {}
+                Some(Err(err)) => return SaveQuery::Failed(err),
+                None => return SaveQuery::Saving,
+            }
+        }
         for storage in &hold.storages {
             match open.get(storage.path()).map_or(HoldState::Failed, LevelStorage::hold_state) {
                 HoldState::Ready => {}
@@ -161,6 +361,12 @@ pub(crate) fn hold_saves_with_timeout(world: &mut World, timeout: Option<std::ti
     if world.get_resource::<SaveHold>().is_none_or(SaveHold::is_held) {
         return false;
     }
+    if gameplay_mode(world) {
+        let mut hold = world.resource_mut::<SaveHold>();
+        hold.failure = None;
+        hold.requested = Some(Instant::now());
+        return true;
+    }
     let actors_ready = match timeout {
         Some(timeout) => crate::actor::storage::finish_actor_loads_with_timeout(world, timeout),
         None => crate::actor::storage::finish_actor_loads(world),
@@ -173,16 +379,32 @@ pub(crate) fn hold_saves_with_timeout(world: &mut World, timeout: Option<std::ti
     }
     world.trigger(LevelSaving);
     levels::save_levels(world);
-    let storages = levels::level_storages(world);
-    set_held(world, &storages, LevelStorage::hold);
-    let mut hold = world.resource_mut::<SaveHold>();
-    hold.holds += 1;
-    hold.held = Some(Hold { storages, tickets: Vec::new() });
-    world.trigger(SaveHeld);
+    begin_hold(world, None);
     true
 }
 
+fn begin_hold(world: &mut World, epoch: Option<Epoch>) {
+    let storages = if gameplay_mode(world) {
+        world.get_resource::<OpenStorages>().map(|open| open.iter().map(|storage| storage.handle().clone()).collect()).unwrap_or_default()
+    } else {
+        levels::level_storages(world)
+    };
+    set_held(world, &storages, LevelStorage::hold);
+    let mut hold = world.resource_mut::<SaveHold>();
+    hold.holds += 1;
+    hold.requested = None;
+    hold.held = Some(Hold { storages, tickets: Vec::new(), epoch: epoch.map(Mutex::new) });
+    world.trigger(SaveHeld);
+}
+
 pub fn resume_saves(world: &mut World) -> bool {
+    if let Some(mut hold) = world.get_resource_mut::<SaveHold>() {
+        let requested = hold.requested.take().is_some();
+        let failed = hold.failure.take().is_some();
+        if hold.held.is_none() && (requested || failed) {
+            return true;
+        }
+    }
     let Some(hold) = world.get_resource_mut::<SaveHold>().and_then(|mut hold| hold.held.take()) else {
         return false;
     };

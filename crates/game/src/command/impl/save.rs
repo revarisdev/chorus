@@ -25,6 +25,11 @@ pub static SAVE_COMMAND: CommandDefinition = CommandDefinition::new("save", "Sav
 .overloads(crate::overloads![[CommandParameter::enumeration("mode", MODES).optional()]]);
 
 fn save(context: &mut CommandContext) -> Result<(), CommandMessage> {
+    if crate::save::gameplay_mode(context.world()) {
+        crate::save::request_checkpoint(context.world_mut());
+        context.reply("Checkpoint requested for the end of the tick; completion is recorded in the server log.");
+        return Ok(());
+    }
     if !crate::actor::storage::save_all_actors(context.world_mut()) {
         return Err("Actor storage refused a save; the world is not fully saved to disk".into());
     }
@@ -48,7 +53,7 @@ fn hold(context: &mut CommandContext) -> Result<(), CommandMessage> {
             "The save cannot be held until pending actor storage is ready; retry or check the storage error"
         }.into());
     }
-    context.reply("Saving...");
+    context.reply("Saving; use save query to check when copying is safe.");
     Ok(())
 }
 

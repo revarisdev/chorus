@@ -163,8 +163,8 @@ impl Worlds<'_, '_> {
             .as_deref()
             .and_then(Path::file_name)
             .map_or_else(|| format!("world {}", id.raw()), |name| name.to_string_lossy().into_owned());
-        let storage = builder.folder.as_deref().and_then(|folder| self.open.get_mut(folder));
-        let (level, stored) = self.levels.default().derive(name, storage);
+        let mut storage = builder.folder.as_deref().and_then(|folder| self.open.get_mut(folder));
+        let (level, stored) = self.levels.default().try_derive(name, storage.as_deref_mut())?;
         let default = *self.states.default();
         let state = match level.is_new() {
             true => default,
@@ -173,7 +173,9 @@ impl Worlds<'_, '_> {
                 ..stored
             },
         };
-        level.save_level_data(&state);
+        if let Some(storage) = storage {
+            level.save_level_data_now(&state, storage)?;
+        }
         let mut dimension = match builder.registered.first() {
             Some(first) => {
                 Dimension::with_definition(builder.dimension_type, first.definition(), builder.generator).with_network_ids(builder.registered.iter().map(|registered| registered.network_id()))
