@@ -495,14 +495,32 @@ impl Dimension {
     }
 
     pub fn write_dirty_chunks(&mut self, stored: &StoredBlockEntities) -> usize {
+        self.capture_dirty_chunks_report(stored).0
+    }
+
+    /// Capture all dirty chunks; a rejected enqueue stays dirty. Previously accepted
+    /// gameplay writes remain staged by the storage driver even if another capture fails.
+    /// This method never commits a gameplay epoch.
+    pub fn capture_dirty_chunks(&mut self, stored: &StoredBlockEntities) -> StorageResult<usize> {
+        let (captured, failure) = self.capture_dirty_chunks_report(stored);
+        failure.map_or(Ok(captured), Err)
+    }
+
+    fn capture_dirty_chunks_report(&mut self, stored: &StoredBlockEntities) -> (usize, Option<StorageError>) {
+        if self.storage.is_none() {
+            return (0, None);
+        }
         let dirty: Vec<(i32, i32)> = self.dirty_chunks().collect();
-        dirty
-            .into_iter()
-            .filter(|&position| {
-                let ticks = self.snapshot_ticks(position);
-                self.save_chunk_with_ticks(position, stored.get(&position).map_or(&[], Vec::as_slice), &ticks)
-            })
-            .count()
+        let mut captured = 0;
+        let mut failure = None;
+        for position in dirty {
+            let ticks = self.snapshot_ticks(position);
+            match self.save_chunk_with_ticks(position, stored.get(&position).map_or(&[], Vec::as_slice), &ticks) {
+                Ok(()) => captured += 1,
+                Err(err) => { failure.get_or_insert(err); }
+            }
+        }
+        (captured, failure)
     }
 
     fn write_chunk(&self, position: (i32, i32), chunk: &Chunk, entities: &[BlockEntity], ticks: &[PendingTick]) -> StorageResult<()> {
@@ -513,10 +531,8 @@ impl Dimension {
         storage.save_chunk_with_ticks(self.dimension_type, chunk, entities, ticks, self.current_tick)
     }
 
-    fn save_chunk_with_ticks(&mut self, position: (i32, i32), entities: &[BlockEntity], ticks: &[PendingTick]) -> bool {
-        let Some(chunk) = self.chunks.get(&position).filter(|_| self.storage.is_some()) else {
-            return false;
-        };
+    fn save_chunk_with_ticks(&mut self, position: (i32, i32), entities: &[BlockEntity], ticks: &[PendingTick]) -> StorageResult<()> {
+        let chunk = self.chunks.get(&position).filter(|_| self.storage.is_some()).ok_or(StorageError::Malformed("missing chunk for save"))?;
         match self.write_chunk(position, chunk, entities, ticks) {
             Ok(()) => {
                 if let Some(chunk) = self.chunks.get_mut(&position) {
@@ -524,13 +540,13 @@ impl Dimension {
                     chunk.mark_stored();
                 }
                 self.failed_saves.remove(&position);
-                true
+                Ok(())
             }
             Err(err) => {
                 if self.failed_saves.len() < MAX_FAILED_SAVES && self.failed_saves.insert(position) {
                     error!("failed to save chunk ({}, {}) in {}, keeping it loaded: {err}", position.0, position.1, self.name());
                 }
-                false
+                Err(err)
             }
         }
     }
@@ -681,20 +697,22 @@ impl Dimension {
                 continue;
             }
             let ticks = self.snapshot_ticks(position);
-            if let Some(entities) = stored.remove(&position)
-                && let Some(chunk) = self.chunks.get_mut(&position)
-            {
-                chunk.put_block_entities(entities);
-            }
+            // Active block entities still belong to ECS while the chunk is loaded.
+            // Serialize them alongside retained unknown records without taking ownership until
+            // retirement succeeds; otherwise a retry would append the same records twice.
             if self.chunks[&position].is_dirty() {
                 report.saved += 1;
-                if !self.save_chunk_with_ticks(position, &[], &ticks) {
-                    candidates.remove(&position);
+                if self.save_chunk_with_ticks(position, stored.get(&position).map_or(&[], Vec::as_slice), &ticks).is_err() {
+                    // Keep the candidate for the ordinary unload interval; the next fresh
+                    // snapshot can retry it without retaining a duplicate ECS snapshot.
                     continue;
                 }
             }
             candidates.remove(&position);
             if let Some(mut chunk) = self.chunks.remove(&position) {
+                if let Some(entities) = stored.remove(&position) {
+                    chunk.put_block_entities(entities);
+                }
                 // Actor ownership is handed off even when fallback terrain must not enter the cache.
                 self.unloaded.push((position, std::mem::take(chunk.actors_mut())));
                 if !self.protected.remove(&position) {
@@ -842,6 +860,10 @@ impl Dimension {
 
     pub(crate) fn has_block_swap(&self, pos: glam::IVec3) -> bool {
         self.block_swaps.swaps.iter().any(|swap| swap.pos == pos)
+    }
+
+    pub(crate) fn has_pending_block_entity_swaps(&self) -> bool {
+        !self.block_swaps.swaps.is_empty()
     }
 
     pub(crate) fn take_block_swaps(&mut self) -> Vec<BlockSwap> {

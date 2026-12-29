@@ -1,7 +1,7 @@
 use crate::generator::dimension::Dimension;
 use crate::levels::{DimensionIndex, OpenStorages};
 use crate::light::LightTable;
-use crate::storage::{LevelData, LevelStorage, StorageHandle, StorageResult};
+use crate::storage::{LevelData, LevelStorage, StorageError, StorageHandle, StorageResult};
 use crate::world_state::WorldState;
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::world::{DeferredWorld, World};
@@ -104,7 +104,9 @@ fn register_level(mut world: DeferredWorld, context: HookContext) {
 fn save_level_on_despawn(world: DeferredWorld, context: HookContext) {
     let Some(level) = world.get::<Level>(context.entity) else { return };
     let Some(state) = world.get::<WorldState>(context.entity) else { return };
-    level.save_level_data(state);
+    if let Err(err) = level.save_level_data(state) {
+        error!("failed to queue metadata for despawning level {}: {err}", level.name);
+    }
 }
 
 impl Level {
@@ -121,7 +123,16 @@ impl Level {
     /// Opens the level at `path`, creating it if there is none.
     #[tracing::instrument(name = "level", skip_all)]
     pub fn try_open(path: impl AsRef<Path>, name: impl Into<String>, seed: i64, registry: &BlockRegistry, compression_level: u8) -> StorageResult<(Self, WorldState)> {
-        let mut storage = LevelStorage::open(path, registry, compression_level)?;
+        Self::open_with(LevelStorage::open(path, registry, compression_level)?, name, seed, registry, compression_level)
+    }
+
+    /// Opens a server gameplay world whose writes require an explicit checkpoint.
+    /// Startup must synchronously publish final generator/spawn metadata before admission.
+    pub fn try_open_gameplay(path: impl AsRef<Path>, name: impl Into<String>, seed: i64, registry: &BlockRegistry, compression_level: u8) -> StorageResult<(Self, WorldState)> {
+        Self::open_with(LevelStorage::open_gameplay(path, registry, compression_level)?, name, seed, registry, compression_level)
+    }
+
+    fn open_with(mut storage: LevelStorage, name: impl Into<String>, seed: i64, registry: &BlockRegistry, compression_level: u8) -> StorageResult<(Self, WorldState)> {
         let stored = storage.read_level_data()?;
         let mut level = Self::in_memory(name, seed);
         level.compression_level = compression_level;
@@ -151,8 +162,8 @@ impl Level {
         }
     }
 
-    pub fn derive(&self, name: impl Into<String>, storage: Option<&mut LevelStorage>) -> (Self, WorldState) {
-        let mut level = Self {
+    fn derived(&self, name: impl Into<String>, persistent: bool) -> Self {
+        Self {
             spawn: self.spawn,
             compression_level: self.compression_level,
             chunk_saving: self.chunk_saving,
@@ -160,12 +171,30 @@ impl Level {
             lookahead: self.lookahead,
             chunk_cache: self.chunk_cache,
             light_table: self.light_table.clone(),
-            keep_loaded: storage.is_none(),
+            keep_loaded: !persistent,
             ..Self::in_memory(name, self.seed)
+        }
+    }
+
+    /// A persistent gameplay instance must not replace unreadable metadata with defaults.
+    pub fn try_derive(&self, name: impl Into<String>, storage: Option<&mut LevelStorage>) -> StorageResult<(Self, WorldState)> {
+        let mut level = self.derived(name, storage.is_some());
+        let state = match storage {
+            Some(storage) => {
+                let stored = storage.read_level_data()?;
+                level.load_from(storage, stored)
+            }
+            None => WorldState::default(),
         };
+        Ok((level, state))
+    }
+
+    pub fn derive(&self, name: impl Into<String>, storage: Option<&mut LevelStorage>) -> (Self, WorldState) {
+        let mut level = self.derived(name, storage.is_some());
         let state = match storage {
             Some(storage) => {
                 let stored = storage.read_level_data().unwrap_or_else(|err| {
+                    assert!(!storage.is_gameplay(), "failed to read gameplay level {}: {err}; use try_derive", level.name);
                     warn!("failed to read the level data of \"{}\", starting it over: {err}", level.name);
                     None
                 });
@@ -251,7 +280,11 @@ impl Level {
     }
 
     pub fn open_storage(&self, path: impl AsRef<Path>, registry: &BlockRegistry) -> StorageResult<LevelStorage> {
-        LevelStorage::open(path.as_ref(), registry, self.compression_level)
+        if self.storage.as_ref().is_some_and(|storage| storage.is_gameplay()) {
+            LevelStorage::open_gameplay(path.as_ref(), registry, self.compression_level)
+        } else {
+            LevelStorage::open(path.as_ref(), registry, self.compression_level)
+        }
     }
 
     pub fn resolve_block_tag(&self, tag: &nbtx::Compound) -> Option<i32> {
@@ -271,10 +304,24 @@ impl Level {
     }
 
     #[tracing::instrument(name = "level", skip_all)]
-    pub fn save_level_data(&self, state: &WorldState) {
+    pub fn save_level_data(&self, state: &WorldState) -> StorageResult<()> {
         if let Some(storage) = &self.storage {
-            storage.save_level_data(self.level_data(state));
+            storage.save_level_data(self.level_data(state))?;
         }
+        Ok(())
+    }
+
+    /// Publish the startup identity and generator metadata before gameplay can use it.
+    /// This is a separate file write, not part of a LevelDB transaction.
+    pub fn save_level_data_now(&self, state: &WorldState, storage: &mut LevelStorage) -> StorageResult<()> {
+        if !self.storage.as_ref().is_some_and(|handle| Arc::ptr_eq(handle, storage.handle())) {
+            return Err(StorageError::Malformed("level metadata storage mismatch"));
+        }
+        storage.write_level_data(&self.level_data(state))
+    }
+
+    pub(crate) fn metadata_snapshot(&self, state: &WorldState) -> LevelData {
+        self.level_data(state)
     }
 
     pub fn queue_poll_generation(mut scheduler: ResMut<Scheduler>) {

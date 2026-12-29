@@ -1,7 +1,7 @@
 use crate::generator::dimension::Dimension;
 use crate::level::Level;
 use crate::light::Light;
-use crate::storage::{LevelStorage, StorageHandle, StorageJobsTask, StorageRequestsTask, WriteFailure};
+use crate::storage::{LevelStorage, StorageError, StorageHandle, StorageJobsTask, StorageRequestsTask, StorageResult, WriteFailure};
 use crate::world_state::WorldState;
 use crate::{BlockUpdated, DimensionId};
 use bevy_ecs::prelude::{Component, Entity, In, MessageWriter, Query, Res, ResMut, Resource, World};
@@ -349,27 +349,106 @@ pub fn save_dimension(world: &mut World, entity: Entity) -> usize {
     world.get_mut::<Dimension>(entity).map_or(0, |mut dimension| dimension.save(&stored))
 }
 
+/// Stages terrain, associated block entities and pending ticks. This never seals a
+/// gameplay epoch; the caller must first capture actor and player state as well.
+pub fn capture_levels(world: &mut World) -> StorageResult<usize> {
+    // The normal Reconcile/Track/Refresh stages are authoritative. A pending
+    // block swap can cause a drop/entity transfer during reconciliation; never
+    // invoke it here and then commit before those gameplay effects have settled.
+    if world.query::<&Dimension>().iter(world).any(|dimension| dimension.is_persistent() && dimension.has_pending_block_entity_swaps()) {
+        return Err(StorageError::Malformed("block entity gameplay changes not yet reconciled"));
+    }
+    // Fresh generation may have finished after Track without a block edit.
+    crate::block_entity::track_block_entity_chunks(world);
+    crate::block_entity::refresh_block_entities(world);
+    let dimensions: Vec<Entity> = world.query_filtered::<Entity, bevy_ecs::prelude::With<Dimension>>().iter(world).collect();
+    let mut captured = 0;
+    let mut failure = None;
+    for entity in dimensions {
+        let dimension = world.get::<Dimension>(entity).ok_or(StorageError::Malformed("missing dimension during capture"))?;
+        if !dimension.is_persistent() {
+            continue;
+        }
+        let dirty: std::collections::HashSet<_> = dimension.dirty_chunks().collect();
+        let stored = crate::block_entity::stored_block_entities(world, entity, |chunk| dirty.contains(&chunk));
+        if let Some(index) = world.get::<crate::block_entity::BlockEntityIndex>(entity)
+            && dirty.iter().any(|&chunk| index.in_chunk(chunk).count() != stored.get(&chunk).map_or(0, Vec::len))
+        {
+            let err = StorageError::Malformed("block entity snapshot incomplete");
+            error!("failed to capture level dimension {entity:?}: {err}");
+            failure.get_or_insert(err);
+            continue;
+        }
+        match world.get_mut::<Dimension>(entity).ok_or(StorageError::Malformed("missing dimension during capture"))?.capture_dirty_chunks(&stored) {
+            Ok(count) => captured += count,
+            Err(err) => { failure.get_or_insert(err); }
+        }
+    }
+    failure.map_or(Ok(captured), Err)
+}
+
+/// Queues metadata independently of terrain capture so the gameplay caller can
+/// refuse the entire epoch if any capture failed. The .dat file is separate
+/// from the LevelDB transaction; metadata write failures have their own result.
+pub fn capture_level_data(world: &mut World) -> StorageResult<()> {
+    let mut failure = None;
+    for (level, state) in world.query::<(&Level, &WorldState)>().iter(world) {
+        if let Err(err) = level.save_level_data(state) {
+            error!("failed to queue metadata for level {}: {err}", level.name);
+            failure.get_or_insert(err);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Startup, after selecting generator and spawn, must reserve the identity base
+/// on disk before gameplay can create or save actors. No epoch commit is implied.
+pub fn save_level_data_blocking(world: &mut World, entity: Entity) -> StorageResult<()> {
+    let level = world.get::<Level>(entity).ok_or(StorageError::Malformed("missing level during metadata save"))?;
+    let Some(handle) = level.storage().cloned() else { return Ok(()) };
+    let state = world.get::<WorldState>(entity).ok_or(StorageError::Malformed("missing world state during metadata save"))?;
+    let data = level.metadata_snapshot(state);
+    let mut open = world.get_resource_mut::<OpenStorages>().ok_or(StorageError::Malformed("missing open level storage"))?;
+    let storage = open.get_mut(handle.path()).filter(|storage| Arc::ptr_eq(storage.handle(), &handle)).ok_or(StorageError::Malformed("level metadata storage mismatch"))?;
+    storage.write_level_data(&data)
+}
+
+/// A legacy direct-mode save for importers/tests. In gameplay mode it only stages
+/// data, and must never be used as evidence that an epoch has been committed.
 pub fn save_levels(world: &mut World) -> usize {
     let dimensions: Vec<Entity> = world.query_filtered::<Entity, bevy_ecs::prelude::With<Dimension>>().iter(world).collect();
     let mut saved = 0;
     for entity in dimensions {
         saved += save_dimension(world, entity);
     }
-    for (level, state) in world.query::<(&Level, &WorldState)>().iter(world) {
-        level.save_level_data(state);
+    if let Err(err) = capture_level_data(world) {
+        error!("level metadata capture was incomplete: {err}");
     }
     saved
 }
 
+/// Wait for accepted writes. A gameplay driver must refuse to flush unsealed
+/// staged work rather than turning a partial capture into a committed epoch.
+pub fn flush_levels(world: &mut World) -> StorageResult<()> {
+    if world.get_resource::<OpenStorages>().is_none() {
+        let persistent = world.query::<&Level>().iter(world).any(|level| level.storage().is_some());
+        return if persistent { Err(StorageError::Malformed("missing open level storage")) } else { Ok(()) };
+    }
+    let mut open = world.resource_mut::<OpenStorages>();
+    let mut failure = None;
+    for storage in open.iter_mut() {
+        if let Err(err) = storage.flush_blocking() {
+            error!("failed to write {} to disk: {err}", storage.path().display());
+            failure.get_or_insert(err);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 pub fn save_levels_blocking(world: &mut World) -> usize {
     let saved = save_levels(world);
-    let storages = level_storages(world);
-    if let Some(mut open) = world.get_resource_mut::<OpenStorages>() {
-        for storage in storages {
-            if let Some(Err(err)) = open.get_mut(storage.path()).map(LevelStorage::flush_blocking) {
-                error!("failed to write {} to disk: {err}", storage.path().display());
-            }
-        }
+    if flush_levels(world).is_err() {
+        return 0;
     }
     saved
 }

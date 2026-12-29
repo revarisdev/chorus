@@ -218,7 +218,13 @@ fn set_aside(path: &Path) -> std::io::Result<()> {
 
 pub(super) fn write_level_data(folder: &Path, data: &LevelData) -> StorageResult<()> {
     let (path, previous) = (folder.join("level.dat"), folder.join("level.dat_old"));
-    let existing = std::fs::read(&path).ok().filter(|bytes| decode_level_data(bytes).is_ok());
+    // I/O refusal is not a corrupt file; do not rename a healthy but inaccessible
+    // level.dat aside or manufacture a new identity in that case.
+    let existing = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes).filter(|bytes| decode_level_data(bytes).is_ok()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
     let encoded = encode_level_data(existing.as_deref(), data)?;
     let temporary = folder.join("level.dat.tmp");
     write_synced(&temporary, &encoded)?;
@@ -226,12 +232,16 @@ pub(super) fn write_level_data(folder: &Path, data: &LevelData) -> StorageResult
         if matches!(read_file(&previous), Some(Err(_))) {
             set_aside(&previous)?;
         }
-        std::fs::copy(&path, previous)?;
+        std::fs::copy(&path, &previous)?;
+        std::fs::OpenOptions::new().write(true).open(&previous)?.sync_all()?;
     } else if path.try_exists()? {
         set_aside(&path)?;
     }
     std::fs::rename(&temporary, &path)?;
-    std::fs::write(folder.join("levelname.txt"), &data.name)?;
+    write_synced(&folder.join("levelname.txt"), data.name.as_bytes())?;
+    // Publish the rename in directory metadata on Unix (including Android).
+    #[cfg(unix)]
+    std::fs::File::open(folder)?.sync_all()?;
     Ok(())
 }
 
