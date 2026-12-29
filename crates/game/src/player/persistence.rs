@@ -135,17 +135,17 @@ pub struct JoinState {
 const UNREADABLE_DATA_MESSAGE: &str = "Your player data could not be read, please try again later.";
 
 #[derive(Component)]
-pub struct PlayerPrefetch(Receiver<PlayerRead>);
+pub struct PlayerPrefetch(Option<Receiver<PlayerRead>>);
 
 impl PlayerPrefetch {
     pub fn start(storage: &StorageHandle, identity: &PlayerIdentity) -> Self {
         let (reply, read) = unbounded();
         storage.request_player(&identity.uuid().to_string(), reply);
-        Self(read)
+        Self(Some(read))
     }
 
     pub fn poll(&self) -> Option<PlayerRead> {
-        match self.0.try_recv() {
+        match self.0.as_ref()?.try_recv() {
             Ok(read) => Some(read),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(StorageError::Database("the level database closed before answering".to_owned()))),
@@ -418,6 +418,7 @@ fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inve
 #[derive(Resource, Default)]
 pub(crate) struct PlayerCapture {
     pub attempt_failed: bool,
+    pub attempted: usize,
     // A disconnected snapshot cannot be reconstructed from a despawned entity.
     // Block publication and re-admission instead of replacing it with stale data.
     pub retired_failed: std::collections::HashSet<uuid::Uuid>,
@@ -459,6 +460,9 @@ pub fn save_players(
         capture.attempt_failed = true;
     }
     for (entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn) in &players {
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.attempted += 1;
+        }
         if !store(
             storage,
             identity,
@@ -502,6 +506,7 @@ fn restore_joining_players(
     mut changes: MessageReader<SessionStateChanged>,
     mut waiting: Local<Vec<Entity>>,
     joining: Query<(&PlayerIdentity, Option<&PlayerPrefetch>)>,
+    live: Query<(Entity, &PlayerIdentity), bevy_ecs::prelude::With<Player>>,
     levels: Levels,
     dimensions: Dimensions,
     items: Res<ItemRegistry>,
@@ -517,8 +522,21 @@ fn restore_joining_players(
             commands.entity(entity).kick(UNREADABLE_DATA_MESSAGE);
             return false;
         }
+        // A duplicate login can reach Setup before the earlier connection's
+        // quit snapshot. In gameplay mode discard any prefetched stale read
+        // and keep the setup barrier until the older player retires.
+        if levels.default().storage().is_some_and(|storage| storage.is_gameplay())
+            && live.iter().any(|(other, previous)| other != entity && previous.uuid() == identity.uuid())
+        {
+            commands.entity(entity).insert(PlayerPrefetch(None));
+            return true;
+        }
         let read = match (levels.default().storage(), prefetch) {
             (None, _) => None,
+            (Some(storage), prefetch) if prefetch.is_none_or(|value| value.0.is_none()) => {
+                commands.entity(entity).insert(PlayerPrefetch::start(storage, identity));
+                return true;
+            }
             (Some(storage), None) => {
                 commands.entity(entity).insert(PlayerPrefetch::start(storage, identity));
                 return true;
@@ -749,7 +767,7 @@ mod tests {
         let (reply, read) = unbounded();
         reply.send(Err(StorageError::Database("bad entry in block".to_owned()))).unwrap();
         let player = crate::world::test_levels::play_session(&mut world, DimensionId(0));
-        world.entity_mut(player).insert((PlayerIdentity::new("Steve".into(), String::new(), None), PlayerPrefetch(read)));
+        world.entity_mut(player).insert((PlayerIdentity::new("Steve".into(), String::new(), None), PlayerPrefetch(Some(read))));
         world.write_message(SessionStateChanged {
             entity: player,
             from: SessionState::Resource,
@@ -1118,11 +1136,54 @@ mod tests {
         let (reply, read) = unbounded();
         reply.send(Ok(Some(vec![0xff, 0, 1]))).unwrap();
         let player = crate::world::test_levels::play_session(&mut world, DimensionId(0));
-        world.entity_mut(player).insert((PlayerIdentity::new("Steve".into(), String::new(), None), PlayerPrefetch(read)));
+        world.entity_mut(player).insert((PlayerIdentity::new("Steve".into(), String::new(), None), PlayerPrefetch(Some(read))));
         world.write_message(SessionStateChanged { entity: player, from: SessionState::Resource, to: SessionState::Setup });
         world.run_system(restore).unwrap();
         assert!(world.get::<crate::network::session::Session>(player).unwrap().is_closed());
         assert!(world.get::<JoinState>(player).is_none());
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn gameplay_rejoin_waits_for_the_earlier_player_and_reads_its_staged_snapshot() {
+        let directory = std::env::temp_dir().join(format!("chorus_player_rejoin_epoch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut world = World::new();
+        world.run_system_once(ItemRegistry::init).unwrap();
+        world.run_system_once(BlockRegistry::init).unwrap();
+        world.init_resource::<bevy_ecs::message::Messages<SessionStateChanged>>();
+        let (level, state) = Level::try_open_gameplay(&directory, "test", 0, world.resource::<BlockRegistry>(), 1).unwrap();
+        let level = world.spawn((level, state)).id();
+        world.insert_resource(DefaultLevel(level));
+        let identity = PlayerIdentity::new("Steve".into(), String::new(), None);
+        let earlier = world.spawn((Player, identity.clone())).id();
+        let player = crate::world::test_levels::play_session(&mut world, DimensionId(0));
+        // A prefetch from before the quit must not be accepted.
+        let mut data = PlayerData::from_nbt(&nbtx::Value::Compound(nbtx::Compound::new())).unwrap();
+        data.selected_slot = 1;
+        let (reply, read) = unbounded();
+        reply.send(Ok(Some(nbtx::to_le_bytes(&data.to_nbt()).unwrap()))).unwrap();
+        world.entity_mut(player).insert((identity.clone(), PlayerPrefetch(Some(read))));
+        let restore = world.register_system(restore_joining_players);
+        world.write_message(SessionStateChanged { entity: player, from: SessionState::Resource, to: SessionState::Setup });
+        world.run_system(restore).unwrap();
+        assert!(world.get::<JoinState>(player).is_none());
+        assert!(world.get::<PlayerPrefetch>(player).is_some_and(|prefetch| prefetch.0.is_none()));
+        data.selected_slot = 5;
+        let storage = levels::default_level(&world).storage().cloned().unwrap();
+        storage.save_player(&identity.uuid().to_string(), &data).unwrap();
+        world.despawn(earlier);
+        world.run_system(restore).unwrap();
+        let database = levels::default_storage_mut(&mut world).unwrap();
+        let started = std::time::Instant::now();
+        while database.has_work() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            database.drive_requests(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        }
+        world.run_system(restore).unwrap();
+        assert_eq!(world.get::<JoinState>(player).unwrap().inventory.held_slot(), 5);
+        drop(storage);
         drop(world);
         let _ = std::fs::remove_dir_all(directory);
     }

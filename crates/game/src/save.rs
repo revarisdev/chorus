@@ -132,13 +132,18 @@ fn capture_epoch(world: &mut World) -> StorageResult<Epoch> {
             return Err(StorageError::Database("unresolved disconnected player capture".into()));
         }
         capture.attempt_failed = false;
+        capture.attempted = 0;
     }
+    let expected_players = world.query_filtered::<bevy_ecs::prelude::Entity, (
+        bevy_ecs::prelude::With<crate::player::Player>,
+        bevy_ecs::prelude::With<crate::player::identity::PlayerIdentity>,
+    )>().iter(world).count();
     let saved = levels::capture_levels(world)?;
     if !crate::actor::storage::save_all_actors(world) {
         return Err(StorageError::Database("actor snapshot incomplete".into()));
     }
     world.trigger(LevelSaving);
-    if world.resource::<PlayerCapture>().attempt_failed {
+    if world.resource::<PlayerCapture>().attempt_failed || world.resource::<PlayerCapture>().attempted < expected_players {
         return Err(StorageError::Database("player snapshot incomplete".into()));
     }
     levels::capture_level_data(world)?;
