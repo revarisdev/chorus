@@ -670,6 +670,10 @@ mod tests {
     }
 
     fn world_with_level(name: &str) -> (World, PathBuf) {
+        world_with_level_mode(name, false)
+    }
+
+    fn world_with_level_mode(name: &str, gameplay: bool) -> (World, PathBuf) {
         bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
         bevy_tasks::AsyncComputeTaskPool::get_or_init(bevy_tasks::TaskPool::default);
         bevy_tasks::IoTaskPool::get_or_init(bevy_tasks::TaskPool::default);
@@ -682,10 +686,14 @@ mod tests {
         let mut kinds = ActorRegistry::default();
         kinds.register(MOB);
         world.insert_resource(kinds);
-        let (level, _) = Level::open(&directory, "test", 0, world.resource::<BlockRegistry>(), 1);
+        let (level, state) = if gameplay {
+            Level::try_open_gameplay(&directory, "test", 0, world.resource::<BlockRegistry>(), 1).unwrap()
+        } else {
+            Level::open(&directory, "test", 0, world.resource::<BlockRegistry>(), 1)
+        };
         let air_id = world.resource::<BlockRegistry>().air().raw();
         let level = {
-            let level = world.spawn(level).id();
+            let level = world.spawn((level, state)).id();
             world.insert_resource(DefaultLevel(level));
             level
         };

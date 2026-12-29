@@ -494,3 +494,70 @@ fn a_retired_actor_database_cannot_report_a_successful_save() {
     assert_eq!(crate::save::query_hold(&world), crate::save::SaveQuery::NotHeld);
     finish(world, directory);
 }
+
+#[test]
+fn gameplay_pickup_quit_and_unload_publish_one_consistent_epoch_on_reopen() {
+    use crate::actor::item::{ITEM_KIND, handle_item_pickup};
+    use crate::inventory::PlayerInventory;
+    use crate::item::ItemTaken;
+    use crate::item::item_entity::ItemEntity;
+    use crate::item::item_stack::ItemStack;
+    use crate::level::storage::LevelStorage;
+    use crate::network::handler::play::PlayerConnectionChanged;
+    use crate::player::Player;
+    use crate::player::chunk_view::ChunkView;
+    use crate::player::effect::Effects;
+    use crate::player::experience::Experience;
+    use crate::player::gamemode::Gamemode;
+    use crate::player::health::Health;
+    use crate::player::identity::PlayerIdentity;
+    use crate::player::persistence::{save_players, save_quitting_players};
+    use crate::registry::item_registry::ItemRegistry;
+    use crate::save::{SaveMode, save_world};
+    let (mut world, directory) = world_with_level_mode("gameplay_pickup", true);
+    world.run_system_once(ItemRegistry::init).unwrap();
+    world.init_resource::<bevy_ecs::message::Messages<ItemTaken>>();
+    world.init_resource::<bevy_ecs::message::Messages<PlayerConnectionChanged>>();
+    world.add_observer(save_players);
+    world.resource_mut::<ActorRegistry>().register(ITEM_KIND);
+    finish_loading(&mut world);
+    let stick = world.resource::<ItemRegistry>().get("minecraft:stick").unwrap();
+    let identity = PlayerIdentity::new("Sorter".into(), String::new(), None);
+    let uuid = identity.uuid().to_string();
+    let player = world.spawn((
+        Player, identity, ActorId { unique_id: 100, runtime_id: 100 },
+        Transform::at(Vec3::new(FIRST, 64.0 + crate::player::PLAYER_EYE_HEIGHT, -3.25)),
+        DimensionId(0), ChunkView::default(), Gamemode::Survival, PlayerInventory::new(),
+        Health::default(), Effects::default(), Experience::default(),
+    )).id();
+    let item = ITEM_KIND.spawn_in_world(&mut world, SpawnContext {
+        actor: ActorId { unique_id: 7, runtime_id: 7 },
+        position: Vec3::new(FIRST, 64.0, -3.25),
+        rotation: Vec2::ZERO,
+        velocity: Vec3::ZERO,
+        dimension: DimensionId(0),
+    });
+    world.entity_mut(item).insert(ItemEntity::restore(ItemStack { id: stick, count: 12, ..ItemStack::default() }, 0, 0));
+    assert!(save_world(&mut world, SaveMode::Blocking).is_some());
+    assert_eq!(stored(&mut world, 1), [7]);
+    assert!(levels::default_storage_mut(&mut world).unwrap().load_player(&uuid).unwrap().unwrap().inventory.is_empty());
+    world.run_system_once(handle_item_pickup).unwrap();
+    assert!(world.entity(item).contains::<Despawn>());
+    world.write_message(PlayerConnectionChanged::Quit { entity: player, name: "Sorter".into() });
+    world.run_system_once(save_quitting_players).unwrap();
+    world.despawn(player);
+    unload(&mut world, 1);
+    // The departed player's captured record is visible before publication.
+    assert_eq!(levels::default_storage_mut(&mut world).unwrap().load_player(&uuid).unwrap().unwrap().inventory[0].item.count, 12);
+    assert!(save_world(&mut world, SaveMode::Blocking).is_some());
+    let blocks = BlockRegistry::vanilla();
+    levels::default_storage_mut(&mut world).unwrap().close().unwrap();
+    drop(world);
+    let mut reopened = LevelStorage::open(&directory, &blocks, 1).unwrap();
+    let data = reopened.load_player(&uuid).unwrap().unwrap();
+    assert_eq!(data.inventory.iter().filter(|slot| slot.item.name == "minecraft:stick").map(|slot| u32::from(slot.item.count)).sum::<u32>(), 12);
+    assert!(reopened.load_entities(DimensionType::Overworld, 1, -1).unwrap().is_empty());
+    reopened.close().unwrap();
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(directory);
+}

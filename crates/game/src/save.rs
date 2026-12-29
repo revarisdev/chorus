@@ -510,4 +510,54 @@ mod tests {
         drop(storage);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    fn gameplay_world(name: &str) -> (World, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("chorus_gameplay_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut world = World::new();
+        world.insert_resource(BlockRegistry::vanilla());
+        let (level, state) = Level::try_open_gameplay(&folder, "state", 0, world.resource::<BlockRegistry>(), 1).unwrap();
+        let level = world.spawn((level, state)).id();
+        world.insert_resource(DefaultLevel(level));
+        world.init_resource::<SaveHold>();
+        (world, folder)
+    }
+
+    #[test]
+    fn failed_complete_capture_does_not_publish_staged_player_data() {
+        use crate::level::player_data::PlayerData;
+        let (mut world, folder) = gameplay_world("refused_capture");
+        let mut data = PlayerData::from_nbt(&nbtx::Value::Compound(nbtx::Compound::new())).unwrap();
+        data.selected_slot = 1;
+        let storage = levels::default_level(&world).storage().cloned().unwrap();
+        storage.save_player("fixture", &data).unwrap();
+        assert!(save_world(&mut world, SaveMode::Blocking).is_some());
+        data.selected_slot = 2;
+        storage.save_player("fixture", &data).unwrap();
+        world.add_observer(|_: On<LevelSaving>, mut capture: ResMut<PlayerCapture>| capture.attempt_failed = true);
+        assert!(save_world(&mut world, SaveMode::Blocking).is_none());
+        assert!(levels::default_storage_mut(&mut world).unwrap().close().is_err());
+        drop(storage);
+        drop(world);
+        let blocks = BlockRegistry::vanilla();
+        let mut reopened = LevelStorage::open(&folder, &blocks, 1).unwrap();
+        assert_eq!(reopened.load_player("fixture").unwrap().unwrap().selected_slot, 1);
+        reopened.close().unwrap();
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn gameplay_hold_waits_for_epoch_acknowledgement_before_copying() {
+        let (mut world, folder) = gameplay_world("hold");
+        assert!(hold_saves(&mut world));
+        assert_eq!(query_hold(&world), SaveQuery::Saving);
+        process_checkpoint_requests(&mut world);
+        wait_until(&mut world, |storage| storage.hold_state() == HoldState::Ready);
+        assert!(matches!(query_hold(&world), SaveQuery::Ready(_)));
+        assert!(resume_saves(&mut world));
+        assert_eq!(query_hold(&world), SaveQuery::NotHeld);
+        drop(world);
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }

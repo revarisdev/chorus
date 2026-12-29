@@ -1102,4 +1102,28 @@ mod tests {
         assert!(dead.position.is_some_and(|position| position.y > 0.0));
         assert_eq!(dead.vitals.health, Some(Health::default().max()));
     }
+
+    #[test]
+    fn malformed_player_nbt_does_not_admit_a_fresh_player() {
+        let directory = std::env::temp_dir().join(format!("chorus_player_bad_nbt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut world = World::new();
+        world.run_system_once(ItemRegistry::init).unwrap();
+        world.run_system_once(BlockRegistry::init).unwrap();
+        world.init_resource::<bevy_ecs::message::Messages<SessionStateChanged>>();
+        let (level, state) = Level::open(&directory, "test", 0, world.resource::<BlockRegistry>(), 1);
+        let level = world.spawn((level, state)).id();
+        world.insert_resource(DefaultLevel(level));
+        let restore = world.register_system(restore_joining_players);
+        let (reply, read) = unbounded();
+        reply.send(Ok(Some(vec![0xff, 0, 1]))).unwrap();
+        let player = crate::world::test_levels::play_session(&mut world, DimensionId(0));
+        world.entity_mut(player).insert((PlayerIdentity::new("Steve".into(), String::new(), None), PlayerPrefetch(read)));
+        world.write_message(SessionStateChanged { entity: player, from: SessionState::Resource, to: SessionState::Setup });
+        world.run_system(restore).unwrap();
+        assert!(world.get::<crate::network::session::Session>(player).unwrap().is_closed());
+        assert!(world.get::<JoinState>(player).is_none());
+        drop(world);
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }
