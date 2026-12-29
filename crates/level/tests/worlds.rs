@@ -88,3 +88,30 @@ fn a_level_that_cannot_be_opened_is_an_error_or_stays_in_memory() {
     assert!(Level::try_open(&path, "fourth", 0, &registry, 1).is_err(), "another seed would not fit the saved chunks");
     let _ = std::fs::remove_dir_all(path);
 }
+
+
+#[test]
+fn gameplay_bootstrap_reserves_identity_and_child_storage_inherits_mode() {
+    let path = std::env::temp_dir().join(format!("chorus_level_gameplay_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    let registry = BlockRegistry::new();
+    let (main, state) = Level::try_open_gameplay(path.join("main"), "main", 0, &registry, 1).unwrap();
+    assert!(main.storage().unwrap().is_gameplay());
+    assert!(main.is_new());
+    assert!(!path.join("main/level.dat").exists(), "generator and spawn not chosen yet");
+    let child = main.open_storage(path.join("child"), &registry).unwrap();
+    assert!(child.is_gameplay());
+    let mut ecs = World::new();
+    let main = ecs.spawn((main, state)).id();
+    levels::save_level_data_blocking(&mut ecs, main).unwrap();
+    assert!(path.join("main/level.dat").exists());
+    let start_count = ecs.get::<Level>(main).unwrap().start_count;
+    assert_eq!(start_count, 1);
+    drop(child);
+    drop(ecs);
+    let (reopened, _) = Level::try_open_gameplay(path.join("main"), "main", 0, &registry, 1).unwrap();
+    assert_eq!(reopened.start_count, start_count + 1);
+    assert!(!reopened.is_new());
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(path);
+}

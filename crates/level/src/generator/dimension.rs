@@ -1232,6 +1232,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    fn test_entity(x: i32, id: &str) -> BlockEntity {
+        let mut tag = nbtx::Compound::new();
+        tag.insert("x".into(), nbtx::Value::Int(x));
+        tag.insert("y".into(), nbtx::Value::Int(64));
+        tag.insert("z".into(), nbtx::Value::Int(33));
+        tag.insert("id".into(), nbtx::Value::String(id.into()));
+        BlockEntity { y: 64, data: nbtx::Value::Compound(tag) }
+    }
+
+    #[test]
+    fn failed_unload_retry_does_not_duplicate_live_block_entities() {
+        let path = std::env::temp_dir().join(format!("chorus-unload-retry-entities-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut registry = chorus_block::block_registry::BlockRegistry::new();
+        registry.register_all(chorus_vanilla_data::DEFINITIONS.iter().copied());
+        let mut storage = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        let mut dimension = Dimension::new(DimensionType::Overworld, Toy).with_storage(storage.handle().clone());
+        let position = (3, 2);
+        let mut chunk = Chunk::new(3, 2, -4, 24, registry.air().raw(), 1);
+        let unknown = test_entity(49, "unknown");
+        let live = test_entity(50, "Chest");
+        chunk.put_block_entities(vec![unknown.clone()]);
+        chunk.mark_dirty();
+        dimension.insert_chunk(3, 2, chunk);
+        storage.close().unwrap();
+        let mut candidates = HashSet::from([position]);
+        for _ in 0..2 {
+            let mut fresh = StoredBlockEntities::default();
+            fresh.insert(position, vec![live.clone()]);
+            assert!(dimension.capture_dirty_chunks(&fresh).is_err(), "capture exposes refusal");
+            assert_eq!(dimension.unload_candidates(&mut candidates, |_, _| false, 8, &mut fresh).unloaded, 0);
+            assert!(candidates.contains(&position));
+            assert_eq!(fresh[&position].len(), 1, "live record is still owned by ECS");
+            let chunk = dimension.get_chunk(3, 2).unwrap();
+            assert!(chunk.is_dirty());
+            assert_eq!(chunk.block_entities().len(), 1);
+            assert_eq!(chunk.block_entities()[0].data, unknown.data);
+        }
+        drop(storage);
+        let mut storage = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        dimension.set_storage(storage.handle().clone());
+        let mut fresh = StoredBlockEntities::default();
+        fresh.insert(position, vec![live.clone()]);
+        assert_eq!(dimension.unload_candidates(&mut candidates, |_, _| false, 8, &mut fresh).unloaded, 1);
+        assert!(!fresh.contains_key(&position));
+        storage.flush_blocking().unwrap();
+        storage.close().unwrap();
+        drop(dimension);
+        drop(storage);
+        let mut opened = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        let read = opened.load_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 3, 2).unwrap().unwrap();
+        assert_eq!(read.block_entities().len(), 2);
+        for (x, expected) in [(49, unknown), (50, live)] {
+            assert_eq!(read.block_entity_at(x, 64, 33), Some(&expected.data));
+        }
+        drop(opened);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn gameplay_capture_requires_explicit_commit_before_reopen() {
+        let path = std::env::temp_dir().join(format!("chorus-gameplay-chunk-epoch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut registry = chorus_block::block_registry::BlockRegistry::new();
+        registry.register_all(chorus_vanilla_data::DEFINITIONS.iter().copied());
+        let mut storage = crate::storage::LevelStorage::open_gameplay(&path, &registry, 4).unwrap();
+        let mut dimension = Dimension::new(DimensionType::Overworld, Toy).with_storage(storage.handle().clone());
+        let mut chunk = Chunk::new(3, 2, -4, 24, registry.air().raw(), 1);
+        let stone = registry.get_block_id("minecraft:stone").unwrap();
+        chunk.set_block(1, 64, 1, 0, stone.raw());
+        dimension.insert_chunk(3, 2, chunk);
+        assert_eq!(dimension.capture_dirty_chunks(&StoredBlockEntities::default()).unwrap(), 1);
+        assert!(storage.flush_blocking().is_err(), "flush cannot commit staged gameplay data");
+        let receipt = storage.commit_epoch().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match receipt.try_recv() {
+                Ok(ack) => { ack.unwrap(); break; }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => panic!("lost epoch receipt"),
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "epoch did not settle");
+                    storage.drive_requests(Instant::now() + Duration::from_millis(2));
+                    storage.drive_jobs(Instant::now() + Duration::from_millis(2));
+                }
+            }
+        }
+        storage.close().unwrap();
+        drop(storage);
+        drop(dimension);
+        let mut opened = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        let read = opened.load_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 3, 2).unwrap().unwrap();
+        assert_eq!(read.get_block(1, 64, 1, 0), Some(stone.raw()));
+        drop(opened);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn unloading_clean_protected_terrain_still_hands_off_its_actor_list() {
         AsyncComputeTaskPool::get_or_init(TaskPool::default);
