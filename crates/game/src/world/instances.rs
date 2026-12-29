@@ -501,4 +501,42 @@ mod tests {
         assert!(!levels::state(&world, reopened).unwrap().daylight_cycle);
         assert!(levels::default_state(&world).daylight_cycle);
     }
+
+    #[test]
+    fn gameplay_persistent_instances_wait_for_hold_and_do_not_retire_dirty_state() {
+        let default = TempFolder::new("gameplay_default");
+        let stored = TempFolder::new("gameplay_child");
+        let held = TempFolder::new("gameplay_held");
+        let mut world = level_world();
+        let (level, state) = Level::try_open_gameplay(&default.0, "main", 0, world.resource::<BlockRegistry>(), 1).unwrap();
+        let level = world.spawn((level, state)).id();
+        world.insert_resource(crate::level::DefaultLevel(level));
+        world.init_resource::<SaveHold>();
+        let id = create_stored(&mut world, &stored.0);
+        assert!(crate::save::hold_saves(&mut world));
+        let path = held.0.clone();
+        let result = world.run_system_once(move |mut worlds: Worlds| {
+            let builder = WorldBuilder::void(DimensionType::Overworld, 1, worlds.blocks()).stored_in(path.clone());
+            worlds.create(builder)
+        }).unwrap();
+        assert!(result.is_err());
+        assert!(!held.0.exists());
+        assert!(crate::save::resume_saves(&mut world));
+        let (air, stone) = {
+            let blocks = world.resource::<BlockRegistry>();
+            (blocks.air(), blocks.get_block_id("minecraft:stone").unwrap())
+        };
+        {
+            let mut dimension = levels::dimension_mut(&mut world, id).unwrap();
+            let chunk = Chunk::new(0, -1, DimensionType::Overworld.min_sub_chunk_y(), DimensionType::Overworld.sub_chunk_count(), air.raw(), 1);
+            dimension.insert_chunk(0, -1, chunk);
+            assert!(dimension.set_block(BlockPos::new(3, 70, -5), 0, stone));
+        }
+        assert!(!world.run_system_once(move |mut worlds: Worlds| worlds.unload(id)).unwrap());
+        assert!(levels::dimension(&world, id).is_some());
+        let actor = world.spawn((id, ActorIdentifier("test:actor"))).id();
+        assert!(!world.run_system_once(move |mut worlds: Worlds| worlds.unload(id)).unwrap());
+        assert!(world.get_entity(actor).is_ok());
+        drop(world);
+    }
 }
