@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const LAN_DISCOVERY_PORT: u16 = 7551;
 const IDENTITY_PATH: &str = "nethernet.pem";
@@ -108,13 +108,13 @@ impl Servers<'_> {
         lan.into_iter().chain(http).min()
     }
 
-    fn send(&mut self, id: &SessionId, data: &[u8]) {
-        let Some(session) = nether_id(id) else { return };
-        let _ = match (id.transport, &mut self.lan, &mut self.http) {
-            (LAN, Some(lan), _) => lan.send(&session, data),
-            (HTTP, _, Some(http)) => http.send(&session, data),
-            _ => Ok(()),
-        };
+    fn send(&mut self, id: &SessionId, data: &[u8]) -> Result<(), String> {
+        let session = nether_id(id).ok_or_else(|| "invalid session id".to_owned())?;
+        match (id.transport, &mut self.lan, &mut self.http) {
+            (LAN, Some(lan), _) => lan.send(&session, data).map_err(|error| error.to_string()),
+            (HTTP, _, Some(http)) => http.send(&session, data).map_err(|error| error.to_string()),
+            _ => Err("transport unavailable".to_owned()),
+        }
     }
 
     fn disconnect(&mut self, id: &SessionId) {
@@ -343,14 +343,44 @@ fn receive(
     }
 }
 
-fn send(mut servers: Servers, mut closing: ResMut<Closing>, mut batches: MessageReader<SendBatchRequest>, mut disconnects: MessageReader<DisconnectRequest>, mut exits: MessageReader<AppExit>) {
-    for message in batches.read() {
-        servers.send(&message.id, &message.batch.data);
+/// A reliable submission can fail after writing some of its segments. Do not retry that
+/// batch or submit later batches on the same stream. Other transports and sessions are unaffected.
+fn submit_batches<'a>(batches: impl IntoIterator<Item = &'a SendBatchRequest>, mut submit: impl FnMut(&SessionId, &[u8]) -> Result<(), String>) -> HashMap<SessionId, String> {
+    let mut rejected = HashMap::new();
+    for message in batches {
+        if !matches!(message.id.transport, LAN | HTTP) || rejected.contains_key(&message.id) {
+            continue;
+        }
+        if let Err(reason) = submit(&message.id, &message.batch.data) {
+            rejected.insert(message.id.clone(), reason);
+        }
+    }
+    rejected
+}
+
+fn send(
+    mut servers: Servers,
+    mut closing: ResMut<Closing>,
+    mut batches: MessageReader<SendBatchRequest>,
+    mut disconnects: MessageReader<DisconnectRequest>,
+    mut exits: MessageReader<AppExit>,
+    mut state: ResMut<NetworkState>,
+    mut commands: Commands,
+    mut sessions: Query<&mut Session>,
+) {
+    let rejected = submit_batches(batches.read(), |id, data| servers.send(id, data));
+    for (id, reason) in &rejected {
+        warn!(transport = id.transport, key = %id.key, error = %reason, "reliable submission rejected; closing session");
+        servers.disconnect(id);
+        closing.0.remove(id);
+        // The transport may already have gone away and so emit no new event. Use the existing
+        // ECS disconnect path: playing sessions close and follow the normal quit/save lifecycle.
+        state.disconnect(&mut commands, &mut sessions, id);
     }
 
     let now = Instant::now();
     for message in disconnects.read() {
-        if matches!(message.id.transport, LAN | HTTP) {
+        if matches!(message.id.transport, LAN | HTTP) && !rejected.contains_key(&message.id) {
             closing.0.entry(message.id.clone()).or_insert(now + LINGER);
         }
     }
@@ -533,6 +563,7 @@ signaler = \"both\"",
     fn app() -> App {
         let mut app = App::new();
         app.init_resource::<Closing>()
+            .init_resource::<NetworkState>()
             .add_message::<SendBatchRequest>()
             .add_message::<DisconnectRequest>()
             .add_systems(PostUpdate, send)
@@ -630,6 +661,61 @@ signaler = \"both\"",
 
         app.world_mut().get_mut::<Session>(first).unwrap().close(None);
         assert_eq!(listed(&mut app), 0);
+    }
+
+    #[test]
+    fn a_rejection_stops_only_the_affected_ordered_stream() {
+        let failed = SessionId::new(LAN, "1/1", false);
+        let live = SessionId::new(HTTP, "2/2", false);
+        let unrelated = SessionId::new("another-transport", "3/3", false);
+        let messages: Vec<_> = [(&failed, 1), (&live, 2), (&failed, 3), (&unrelated, 4), (&live, 5)]
+            .into_iter()
+            .map(|(id, byte)| SendBatchRequest { id: id.clone(), batch: Batch { data: vec![byte], immediate: false } })
+            .collect();
+        let mut attempted = Vec::new();
+        let rejected = submit_batches(&messages, |id, data| {
+            attempted.push((id.clone(), data[0]));
+            if id == &failed { Err("session closed".to_owned()) } else { Ok(()) }
+        });
+        assert_eq!(attempted, [(failed.clone(), 1), (live.clone(), 2), (live, 5)]);
+        assert_eq!(rejected, HashMap::from([(failed, "session closed".to_owned())]));
+    }
+
+    #[test]
+    fn a_gone_transport_closes_the_play_session_without_despawning_it() {
+        use bevy_ecs::system::RunSystemOnce;
+        use chorus_network::session::state::{SessionState, SessionStateChanged};
+
+        let mut app = app();
+        app.add_message::<SessionStateChanged>();
+        let target = SessionId::new(LAN, "1/1", false);
+        let other = SessionId::new(HTTP, "2/2", false);
+        let ids = [target.clone(), other.clone()];
+        app.world_mut()
+            .run_system_once(move |mut state: ResMut<NetworkState>, mut commands: Commands| {
+                let network = NetworkConfig::default();
+                let server = ServerConfig::default();
+                for id in &ids {
+                    state.connect(&mut commands, id.clone(), &|id| login_config(&server, &network, id), &network.limits);
+                }
+            })
+            .unwrap();
+        let target_entity = app.world().resource::<NetworkState>().entity(&target).unwrap();
+        let other_entity = app.world().resource::<NetworkState>().entity(&other).unwrap();
+        app.world_mut()
+            .run_system_once(move |mut sessions: Query<&mut Session>, mut changes: MessageWriter<SessionStateChanged>| {
+                sessions.get_mut(target_entity).unwrap().set_state(SessionState::Play, &mut changes);
+                sessions.get_mut(other_entity).unwrap().set_state(SessionState::Play, &mut changes);
+            })
+            .unwrap();
+
+        send_reason(&mut app, &target);
+        app.update();
+        assert!(app.world().get::<Session>(target_entity).unwrap().is_closed(), "closed session must be available for quit/save");
+        assert!(!app.world().get::<Session>(other_entity).unwrap().is_closed());
+        assert_eq!(app.world().resource::<NetworkState>().entity(&target), None);
+        assert_eq!(app.world().resource::<NetworkState>().entity(&other), Some(other_entity));
+        assert!(app.world().resource::<Closing>().0.is_empty());
     }
 
     fn send_reason(app: &mut App, id: &SessionId) {
