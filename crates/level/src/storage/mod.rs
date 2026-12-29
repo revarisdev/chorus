@@ -1426,4 +1426,32 @@ mod tests {
             assert_epoch_state(&mut reopened, &registry, if commit { 2 } else { 1 });
         }
     }
+
+    #[test]
+    fn gameplay_bootstrap_metadata_refuses_pending_or_held_epochs() {
+        let world = TempWorld::new("epoch-bootstrap-barrier");
+        let registry = registry();
+        let mut storage = LevelStorage::open_gameplay(&world.0, &registry, 4).unwrap();
+        storage.write_level_data(&level_data("bootstrap")).unwrap();
+        storage.save_level_data(level_data("in-flight")).unwrap();
+        let receipt = storage.commit_epoch().unwrap();
+        // read_level_data submits queued requests but does not drive the DB.
+        // The newest in-flight metadata must be visible without being called durable.
+        assert_eq!(storage.read_level_data().unwrap().unwrap().name, "in-flight");
+        assert_eq!(super::level_data::read_level_data(&world.0).unwrap().unwrap().name, "bootstrap");
+        assert!(storage.write_level_data(&level_data("unsafe")).is_err());
+        storage.flush_blocking().unwrap();
+        receipt.try_recv().unwrap().unwrap();
+        assert_eq!(hold_settled(&mut storage), HoldState::Ready);
+        assert!(storage.write_level_data(&level_data("held-unsafe")).is_err());
+        assert_eq!(storage.read_level_data().unwrap().unwrap().name, "in-flight");
+        storage.release();
+        storage.save_level_data(level_data("staged")).unwrap();
+        assert!(storage.write_level_data(&level_data("stage-unsafe")).is_err());
+        assert_eq!(storage.read_level_data().unwrap().unwrap().name, "staged");
+        assert!(storage.close().is_err());
+        drop(storage);
+        let mut reopened = LevelStorage::open(&world.0, &registry, 4).unwrap();
+        assert_eq!(reopened.read_level_data().unwrap().unwrap().name, "in-flight");
+    }
 }

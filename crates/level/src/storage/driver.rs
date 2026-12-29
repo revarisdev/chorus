@@ -54,6 +54,7 @@ struct Read {
     keys: Vec<Vec<u8>>,
     ticket: Ticket<Values>,
     held: Vec<(usize, Option<Vec<u8>>)>,
+    db_revision: u64,
 }
 
 struct EpochCompletion {
@@ -111,6 +112,7 @@ impl EntityStage {
 struct EntityLoad {
     stage: EntityStage,
     ids: Vec<i64>,
+    revision: u64,
     dimension: DimensionType,
     x: i32,
     z: i32,
@@ -236,6 +238,9 @@ struct Store {
     /// Gameplay data not yet included in a complete checkpoint. Never replayed
     /// by database retry, memtable flush, compaction, hold or close.
     staged: Overlay,
+    gameplay: bool,
+    db_revision: u64,
+    logical_revision: u64,
 }
 
 impl Store {
@@ -258,12 +263,28 @@ impl Store {
             held: self.held(&keys),
             ticket: self.request(&keys),
             keys,
+            db_revision: self.db_revision,
         }
     }
 
-    /// A write that failed after the read was made is in the overlay by now, so that is looked at again.
+    fn stage_changed(&mut self) {
+        if self.gameplay {
+            self.logical_revision = self.logical_revision.wrapping_add(1);
+        }
+    }
+
+    fn db_view_changed(&mut self) {
+        if self.gameplay {
+            self.db_revision = self.db_revision.wrapping_add(1);
+            self.stage_changed();
+        }
+    }
+
+    /// Standalone direct reads preserve the prior retry-overlay semantics.
+    /// Gameplay reads use only the overlay captured at the ordered request.
     fn patch(&self, held: Vec<(usize, Option<Vec<u8>>)>, keys: &[Vec<u8>], mut values: Values) -> Values {
-        for (index, value) in held.into_iter().chain(self.held(keys)) {
+        let later = if self.gameplay { Vec::new() } else { self.held(keys) };
+        for (index, value) in held.into_iter().chain(later) {
             values[index] = value;
         }
         values
@@ -271,6 +292,13 @@ impl Store {
 
     fn take(&mut self, read: &mut Read) -> Option<StorageResult<Values>> {
         let result = self.db.take(&mut read.ticket)?;
+        if self.gameplay && read.db_revision != self.db_revision {
+            // A newer submitted/failed/recovered DB batch may have been
+            // applied after the original multiget was queued. Do not pair
+            // its old DB response with later staged values.
+            *read = self.read(std::mem::take(&mut read.keys));
+            return None;
+        }
         Some(result.map(|values| self.patch(std::mem::take(&mut read.held), &read.keys, values)).map_err(read_error))
     }
 }
@@ -382,7 +410,14 @@ impl Driver {
         gameplay: Option<Arc<EpochPressure>>,
     ) -> Self {
         Self {
-            store: Store { db, overlay: Overlay::default(), staged: Overlay::default() },
+            store: Store {
+                db,
+                overlay: Overlay::default(),
+                staged: Overlay::default(),
+                gameplay: gameplay.is_some(),
+                db_revision: 0,
+                logical_revision: 0,
+            },
             folder: (!in_memory).then(|| path.clone()),
             path,
             reopen,
@@ -461,13 +496,24 @@ impl Driver {
 
     pub(super) fn read_level_data(&mut self) -> StorageResult<Option<LevelData>> {
         self.submit();
-        match self.staged_level_data.as_ref().or(self.held_level_data.as_ref()).or(self.retry_level_data.as_ref()) {
+        let inflight = self.writes.iter().rev().find_map(|write| write.epoch.as_ref()?.metadata.as_ref());
+        match self.staged_level_data.as_ref().or(inflight).or(self.held_level_data.as_ref()).or(self.retry_level_data.as_ref()) {
             Some(data) => Ok(Some(data.clone())),
             None => self.folder.as_deref().map_or(Ok(None), read_level_data),
         }
     }
 
     pub(super) fn write_level_data(&mut self, data: &LevelData) -> StorageResult<()> {
+        if self.gameplay.is_some() {
+            // Synchronous metadata is used before gameplay admission. An
+            // accepted but pending epoch must not overwrite that new identity
+            // later, and a held save cannot be modified.
+            self.submit();
+            if self.is_held() || self.has_uncommitted() || !self.writes.is_empty()
+                || self.failure.is_some() || self.retry_level_data.is_some() || self.metadata_error.is_some() {
+                return Err(StorageError::Database("cannot publish gameplay bootstrap metadata while an epoch or hold is outstanding".into()));
+            }
+        }
         if self.is_held() {
             self.held_level_data = Some(data.clone());
             return Ok(());
@@ -546,6 +592,7 @@ impl Driver {
             let (removed, added) = self.store.staged.apply_counted(&batch);
             let before = pressure.staged.load(Ordering::Relaxed);
             pressure.staged.store(before.saturating_add(added).saturating_sub(removed), Ordering::Relaxed);
+            self.store.stage_changed();
         } else if self.is_held() || self.failure.is_some() {
             self.store.overlay.apply(&batch);
         } else {
@@ -570,6 +617,7 @@ impl Driver {
     }
 
     fn submit_write(&mut self, batch: WriteBatch, epoch: Option<EpochCompletion>) {
+        self.store.db_view_changed();
         let ticket = if self.gameplay.is_some() {
             self.store.db.write_with(batch.clone(), WriteOptions::synced())
         } else {
@@ -634,6 +682,7 @@ impl Driver {
 
     /// Keeps `batch` and every write after it in the overlay, where reads find them, until the database accepts writes again.
     fn fail(&mut self, error: String, batch: Option<(WriteBatch, Option<EpochCompletion>)>) {
+        self.store.db_view_changed();
         if let Hold::Settling { failed, .. } | Hold::Draining { failed } | Hold::Settled { failed } = &mut self.hold {
             *failed = true;
         }
@@ -773,6 +822,7 @@ impl Driver {
                 Recovery::Closed
             }
         };
+        self.store.db_view_changed();
         let reads = (self.loads.iter_mut().map(|load| &mut load.read))
             .chain(self.players.iter_mut().map(|(read, _)| read))
             .chain(self.entities.iter_mut().flat_map(|load| load.stage.reads_mut()))
@@ -780,8 +830,12 @@ impl Driver {
             .chain(self.salvages.iter_mut().flat_map(|salvage| &mut salvage.reads));
         for read in reads {
             // What is held back may be written, and gone from the overlay, before the new answer arrives.
-            read.held.extend(self.store.held(&read.keys));
-            read.ticket = self.store.request(&read.keys);
+            if self.store.gameplay {
+                *read = self.store.read(std::mem::take(&mut read.keys));
+            } else {
+                read.held.extend(self.store.held(&read.keys));
+                read.ticket = self.store.request(&read.keys);
+            }
         }
         self.flush = None;
         if matches!(self.compaction, Compaction::Running(..)) {
@@ -941,6 +995,7 @@ impl Driver {
                     self.entities.push(EntityLoad {
                         stage,
                         ids: Vec::new(),
+                        revision: self.store.logical_revision,
                         dimension,
                         x,
                         z,
@@ -1074,6 +1129,14 @@ impl Driver {
         });
         self.entities.retain_mut(|load| {
             let (dimension, x, z) = (load.dimension, load.x, load.z);
+            // The list and the actor records are a single logical read even
+            // though the codec uses two or more native requests.
+            if store.gameplay && load.revision != store.logical_revision {
+                load.stage = EntityStage::Ids(store.read(vec![digp_key(dimension.id(), x, z)]));
+                load.ids.clear();
+                load.revision = store.logical_revision;
+                return true;
+            }
             let result = match &mut load.stage {
                 EntityStage::Ids(read) => match store.take(read).map(|result| result.map(first)) {
                     None => return true,
@@ -1195,10 +1258,17 @@ impl Driver {
 
     pub(super) fn get_many(&mut self, keys: Vec<Vec<u8>>) -> StorageResult<Values> {
         self.submit();
-        let Read { keys, ticket, held } = self.store.read(keys);
-        let values = self.wait(ticket)?;
-        self.collect_writes();
-        Ok(self.store.patch(held, &keys, values))
+        loop {
+            let Read { keys, ticket, held, db_revision } = self.store.read(keys.clone());
+            let result = self.wait(ticket);
+            self.collect_writes();
+            if self.store.gameplay && db_revision != self.store.db_revision {
+                // Failure may have moved a complete pending epoch into the
+                // retry overlay while the read waited.
+                continue;
+            }
+            return result.map(|values| self.store.patch(held, &keys, values));
+        }
     }
 
     pub(super) fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
@@ -1212,6 +1282,20 @@ impl Driver {
     }
 
     pub(super) fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
+        // The synchronous inspection path also joins actor IDs to a separate
+        // multiget. Restart the whole logical read if its view changes.
+        for _ in 0..8 {
+            self.submit();
+            let revision = self.store.logical_revision;
+            let result = self.load_entities_once(dimension, x, z);
+            if !self.store.gameplay || revision == self.store.logical_revision {
+                return result;
+            }
+        }
+        Err(StorageError::Database("actor state changed during the read; retry".into()))
+    }
+
+    fn load_entities_once(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
         let Some(list) = self.get(digp_key(dimension.id(), x, z))? else { return Ok(Vec::new()) };
         let ids = actor_ids(&list)?;
         let mut actors = Vec::new();
@@ -1334,5 +1418,69 @@ impl Driver {
         let closed = self.wait(ticket);
         self.give_up();
         flushed.and(closed)
+    }
+}
+
+#[cfg(test)]
+mod epoch_read_tests {
+    use super::*;
+    use crate::storage::LevelStorage;
+    use crate::storage::test_support::{TempWorld, registry};
+
+    fn drive_until_ready(storage: &mut LevelStorage, read: &Read) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !storage.driver.store.db.is_done(&read.ticket) {
+            assert!(Instant::now() < deadline, "database read deadline");
+            storage.drive_requests(Instant::now() + Duration::from_millis(5));
+            storage.drive_jobs(Instant::now() + Duration::from_millis(5));
+        }
+    }
+
+    fn read_values(storage: &mut LevelStorage, read: &mut Read) -> Values {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            drive_until_ready(storage, read);
+            if let Some(result) = storage.driver.store.take(read) {
+                return result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "read revision never settled");
+        }
+    }
+
+    #[test]
+    fn gameplay_delayed_multiget_retries_a_complete_view_and_keeps_its_stage_cut() {
+        let world = TempWorld::new("epoch-delayed-read");
+        let mut storage = LevelStorage::open_gameplay(&world.0, &registry(), 4).unwrap();
+        let a = b"epoch-a".to_vec();
+        let b = b"epoch-b".to_vec();
+        storage.put(a.clone(), vec![1]);
+        storage.put(b.clone(), vec![1]);
+        let receipt = storage.commit_epoch().unwrap();
+        storage.flush_blocking().unwrap();
+        receipt.try_recv().unwrap().unwrap();
+
+        storage.put(a.clone(), vec![2]);
+        storage.driver.submit();
+        let mut read = storage.driver.store.read(vec![a.clone(), b.clone()]);
+        drive_until_ready(&mut storage, &read);
+        // Ready answer belongs to the old DB view (B=1). Later writes move
+        // both A and B into a complete newer epoch, then stage A=3.
+        storage.put(b.clone(), vec![2]);
+        let receipt = storage.commit_epoch().unwrap();
+        storage.put(a.clone(), vec![3]);
+        storage.driver.submit();
+        assert!(storage.driver.store.take(&mut read).is_none(), "old DB answer must be discarded");
+        assert_eq!(read_values(&mut storage, &mut read), [Some(vec![3]), Some(vec![2])]);
+        receipt.try_recv().unwrap().unwrap();
+
+        let mut staged_cut = storage.driver.store.read(vec![a.clone(), b.clone()]);
+        drive_until_ready(&mut storage, &staged_cut);
+        // An uncommitted stage change alone does not modify the native DB.
+        // The already-issued multiget must keep its captured stage cut.
+        storage.put(b.clone(), vec![3]);
+        storage.driver.submit();
+        assert_eq!(read_values(&mut storage, &mut staged_cut), [Some(vec![3]), Some(vec![2])]);
+        assert_eq!(storage.get(&b).unwrap(), Some(vec![3]));
+        assert!(storage.close().is_err());
     }
 }
