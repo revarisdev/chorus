@@ -28,7 +28,7 @@ use bevy_app::{App, Plugin};
 use bevy_ecs::message::MessageReader;
 use bevy_ecs::prelude::{Add, Commands, Component, Entity, EntityRef, Has, Local, On, Query, Res, ResMut, Resource};
 use bevy_ecs::schedule::IntoScheduleConfigs;
-use bevy_ecs::system::EntityCommands;
+use bevy_ecs::system::{EntityCommands, ParamSet};
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use facet::Facet;
@@ -436,14 +436,13 @@ fn store(storage: &StorageHandle, identity: &PlayerIdentity, data: StorageResult
 
 pub fn save_players(
     _: On<LevelSaving>,
-    players: Query<Persisted>,
+    mut persistence: ParamSet<(Query<Persisted>, Option<ResMut<PlayerCapture>>)>,
     live: Query<Entity, (bevy_ecs::prelude::With<Player>, bevy_ecs::prelude::With<PlayerIdentity>)>,
     levels: Levels,
     dimensions: Dimensions,
     items: Res<ItemRegistry>,
     blocks: Res<BlockRegistry>,
     components: Option<Res<PersistentComponents>>,
-    mut capture: Option<ResMut<PlayerCapture>>,
 ) {
     let Some(storage) = levels.default().storage() else { return };
     let context = Context {
@@ -453,28 +452,33 @@ pub fn save_players(
         dimensions: &dimensions,
         components: components.as_deref(),
     };
-    if live.iter().any(|entity| players.get(entity).is_err())
-        && let Some(capture) = capture.as_deref_mut()
+    let mut attempted = 0;
+    let mut failed = false;
     {
-        error!("a live player could not be captured");
-        capture.attempt_failed = true;
+        let players = persistence.p0();
+        if live.iter().any(|entity| players.get(entity).is_err()) {
+            error!("a live player could not be captured");
+            failed = true;
+        }
+        for (entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn) in &players {
+            attempted += 1;
+            failed |= !store(
+                storage,
+                identity,
+                snapshot(
+                    entity,
+                    dead,
+                    (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn),
+                    &context,
+                ),
+            );
+        }
     }
-    for (entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn) in &players {
-        if let Some(capture) = capture.as_deref_mut() {
-            capture.attempted += 1;
-        }
-        if !store(
-            storage,
-            identity,
-            snapshot(
-                entity,
-                dead,
-                (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn),
-                &context,
-            ),
-        ) && let Some(capture) = capture.as_deref_mut() {
-            capture.attempt_failed = true;
-        }
+    // EntityRef can read arbitrary plugin components, including the resource
+    // entity in Bevy 0.20. Release that query before mutating capture state.
+    if let Some(mut capture) = persistence.p1() {
+        capture.attempted += attempted;
+        capture.attempt_failed |= failed;
     }
 }
 
@@ -564,14 +568,13 @@ fn restore_joining_players(
 
 pub fn save_quitting_players(
     mut quits: MessageReader<PlayerConnectionChanged>,
-    players: Query<Persisted>,
+    mut persistence: ParamSet<(Query<Persisted>, Option<ResMut<PlayerCapture>>)>,
     identities: Query<&PlayerIdentity>,
     levels: Levels,
     dimensions: Dimensions,
     items: Res<ItemRegistry>,
     blocks: Res<BlockRegistry>,
     components: Option<Res<PersistentComponents>>,
-    mut capture: Option<ResMut<PlayerCapture>>,
 ) {
     let Some(storage) = levels.default().storage() else { return };
     let context = Context {
@@ -581,25 +584,32 @@ pub fn save_quitting_players(
         dimensions: &dimensions,
         components: components.as_deref(),
     };
-    for message in quits.read() {
-        let PlayerConnectionChanged::Quit { entity, .. } = message else { continue };
-        if let Ok((entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn)) = players.get(*entity) {
-            if !store(
-                storage,
-                identity,
-                snapshot(
-                    entity,
-                    dead,
-                    (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn),
-                    &context,
-                ),
-            ) && let Some(capture) = capture.as_deref_mut() {
-                capture.retired_failed.insert(identity.uuid());
+    let mut failed = Vec::new();
+    {
+        let players = persistence.p0();
+        for message in quits.read() {
+            let PlayerConnectionChanged::Quit { entity, .. } = message else { continue };
+            if let Ok((entity, identity, dead, transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn)) = players.get(*entity) {
+                if !store(
+                    storage,
+                    identity,
+                    snapshot(
+                        entity,
+                        dead,
+                        (transform, dimension, gamemode, inventory, ender_chest, health, hunger, effects, experience, spawn),
+                        &context,
+                    ),
+                ) {
+                    failed.push(identity.uuid());
+                }
+            } else if let Ok(identity) = identities.get(*entity) {
+                error!("quitting player {} was missing required snapshot state", identity.name());
+                failed.push(identity.uuid());
             }
-        } else if let (Ok(identity), Some(capture)) = (identities.get(*entity), capture.as_deref_mut()) {
-            error!("quitting player {} was missing required snapshot state", identity.name());
-            capture.retired_failed.insert(identity.uuid());
         }
+    }
+    if let Some(mut capture) = persistence.p1() {
+        capture.retired_failed.extend(failed);
     }
 }
 

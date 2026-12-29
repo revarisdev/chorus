@@ -515,7 +515,7 @@ mod tests {
         assert!(database.schedule_compaction());
         database.drive_requests(Instant::now() + Duration::from_millis(1));
         database.drive_jobs(Instant::now() + Duration::from_millis(1));
-        levels::default_level(&world).save_level_data(levels::default_state(&world));
+        levels::default_level(&world).save_level_data(levels::default_state(&world)).unwrap();
 
         let ticket = world.resource::<Deferred>().0.expect("the observer deferred the query");
         world.resource_mut::<SaveHold>().complete(ticket, vec![(PathBuf::from("plugin.db"), 7)]);
