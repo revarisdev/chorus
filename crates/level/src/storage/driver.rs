@@ -1,10 +1,10 @@
 use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_stored_actor, digp_key, is_chunk_key, player_key, unreadable_chunk_key};
 use super::level_data::{LevelData, read_level_data, write_level_data};
-use super::{EntitiesResult, HoldState, LoadResult, PlayerRead, StorageError, StorageResult, StoredActors, WriteFailure, database_error, read_error};
+use super::{EntitiesResult, EpochPressure, HoldState, LoadResult, PlayerRead, StorageError, StorageResult, StoredActors, WriteFailure, database_error, read_error};
 use crate::chunk::Chunk;
 use crate::dimension_definition::DimensionDefinition;
 use crate::dimension_type::DimensionType;
-use bevy_leveldb::{BatchOp, Drive, JobRunner, Lending, LevelDb, Property, ReadOptions, Ticket, TicketValue, WriteBatch};
+use bevy_leveldb::{BatchOp, Drive, JobRunner, Lending, LevelDb, Property, ReadOptions, Ticket, TicketValue, WriteBatch, WriteOptions};
 use bevy_tasks::{AsyncComputeTaskPool, IoTaskPool};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -30,6 +30,7 @@ pub(super) enum Request {
         reply: Sender<LoadResult>,
     },
     Write(WriteBatch),
+    CommitEpoch(Sender<StorageResult<()>>),
     Player {
         uuid: String,
         reply: Sender<PlayerRead>,
@@ -55,9 +56,15 @@ struct Read {
     held: Vec<(usize, Option<Vec<u8>>)>,
 }
 
+struct EpochCompletion {
+    reply: Sender<StorageResult<()>>,
+    metadata: Option<LevelData>,
+}
+
 struct Write {
     ticket: Ticket<()>,
     batch: WriteBatch,
+    epoch: Option<EpochCompletion>,
 }
 
 pub(super) type Reopen = Box<dyn Fn() -> StorageResult<LevelDb> + Send + Sync>;
@@ -192,12 +199,22 @@ struct Overlay(HashMap<Vec<u8>, Option<Vec<u8>>>);
 
 impl Overlay {
     fn apply(&mut self, batch: &WriteBatch) {
+        self.apply_counted(batch);
+    }
+
+    fn apply_counted(&mut self, batch: &WriteBatch) -> (usize, usize) {
+        let (mut removed, mut added) = (0, 0);
         for op in batch.iter() {
-            match op {
-                BatchOp::Put { key, value } => self.0.insert(key.to_vec(), Some(value.to_vec())),
-                BatchOp::Delete { key } => self.0.insert(key.to_vec(), None),
+            let (key, value) = match op {
+                BatchOp::Put { key, value } => (key, Some(value.to_vec())),
+                BatchOp::Delete { key } => (key, None),
             };
+            added += key.len() + value.as_ref().map_or(0, Vec::len);
+            if let Some(old) = self.0.insert(key.to_vec(), value) {
+                removed += key.len() + old.as_ref().map_or(0, Vec::len);
+            }
         }
+        (removed, added)
     }
 
     fn take_batch(&mut self) -> WriteBatch {
@@ -214,15 +231,22 @@ impl Overlay {
 
 struct Store {
     db: LevelDb,
+    /// Direct held writes or complete submitted epochs retained for recovery.
     overlay: Overlay,
+    /// Gameplay data not yet included in a complete checkpoint. Never replayed
+    /// by database retry, memtable flush, compaction, hold or close.
+    staged: Overlay,
 }
 
 impl Store {
     fn held(&self, keys: &[Vec<u8>]) -> Vec<(usize, Option<Vec<u8>>)> {
-        match self.overlay.0.is_empty() {
-            true => Vec::new(),
-            false => (keys.iter().enumerate()).filter_map(|(index, key)| Some((index, self.overlay.0.get(key)?.clone()))).collect(),
+        if self.overlay.0.is_empty() && self.staged.0.is_empty() {
+            return Vec::new();
         }
+        keys.iter().enumerate().filter_map(|(index, key)| {
+            // A staged deletion must override a prior committed/retry value.
+            Some((index, self.staged.0.get(key).or_else(|| self.overlay.0.get(key))?.clone()))
+        }).collect()
     }
 
     fn request(&mut self, keys: &[Vec<u8>]) -> Ticket<Values> {
@@ -259,6 +283,10 @@ pub(super) struct Driver {
     failure: Option<Failure>,
     closing: bool,
     held_level_data: Option<LevelData>,
+    staged_level_data: Option<LevelData>,
+    retry_level_data: Option<LevelData>,
+    metadata_error: Option<String>,
+    gameplay: Option<Arc<EpochPressure>>,
     codec: Arc<ChunkCodec>,
     queued_writes: Arc<AtomicUsize>,
     requests: Receiver<Request>,
@@ -314,10 +342,8 @@ impl Drop for Driver {
         self.keep_unreadable_chunks();
         while let Ok(request) = self.requests.try_recv() {
             match request {
-                Request::Write(batch) => {
-                    self.queued_writes.fetch_sub(1, Ordering::Relaxed);
-                    self.write(batch);
-                }
+                Request::Write(batch) => self.accept_write(batch),
+                Request::CommitEpoch(reply) => self.commit_epoch(reply),
                 Request::LevelData(data) => self.save_level_data(&data),
                 _ => {}
             }
@@ -353,15 +379,20 @@ impl Driver {
         queued_writes: Arc<AtomicUsize>,
         requests: Receiver<Request>,
         reports: Receiver<Unresolved>,
+        gameplay: Option<Arc<EpochPressure>>,
     ) -> Self {
         Self {
-            store: Store { db, overlay: Overlay::default() },
+            store: Store { db, overlay: Overlay::default(), staged: Overlay::default() },
             folder: (!in_memory).then(|| path.clone()),
             path,
             reopen,
             failure: None,
             closing: false,
             held_level_data: None,
+            staged_level_data: None,
+            retry_level_data: None,
+            metadata_error: None,
+            gameplay,
             codec,
             queued_writes,
             requests,
@@ -405,7 +436,8 @@ impl Driver {
         }
         self.submit();
         let idle = self.store.db.wait_idle();
-        self.hold = Hold::Settling { idle, failed: self.failure.is_some() };
+        let failed = self.failure.is_some() || self.has_uncommitted() || self.metadata_error.is_some();
+        self.hold = Hold::Settling { idle, failed };
     }
 
     pub(super) fn release(&mut self) {
@@ -429,7 +461,7 @@ impl Driver {
 
     pub(super) fn read_level_data(&mut self) -> StorageResult<Option<LevelData>> {
         self.submit();
-        match &self.held_level_data {
+        match self.staged_level_data.as_ref().or(self.held_level_data.as_ref()).or(self.retry_level_data.as_ref()) {
             Some(data) => Ok(Some(data.clone())),
             None => self.folder.as_deref().map_or(Ok(None), read_level_data),
         }
@@ -444,9 +476,43 @@ impl Driver {
     }
 
     fn save_level_data(&mut self, data: &LevelData) {
-        if let Err(err) = self.write_level_data(data) {
-            error!("failed to write the level data of \"{}\": {err}", data.name);
+        if self.gameplay.is_some() {
+            self.staged_level_data = Some(data.clone());
+        } else if let Err(err) = self.write_level_data(data) {
+            error!("failed to write level metadata for {}: {err}", data.name);
         }
+    }
+
+    /// Filesystem metadata is not part of the database atomicity guarantee.
+    /// Only a completed DB epoch makes its metadata eligible to write.
+    fn flush_committed_metadata(&mut self) -> StorageResult<()> {
+        let Some(data) = self.retry_level_data.as_ref() else { return Ok(()) };
+        // A pre-hold epoch may finish while the hold is settling; it must
+        // write metadata before Ready, not route it to post-hold staging.
+        match self.folder.as_deref().map_or(Ok(()), |folder| write_level_data(folder, data)) {
+            Ok(()) => {
+                self.retry_level_data = None;
+                self.metadata_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!("database epoch written, but level metadata was not saved: {err}");
+                self.metadata_error = Some(message.clone());
+                if let Hold::Settling { failed, .. } | Hold::Draining { failed } | Hold::Settled { failed } = &mut self.hold {
+                    *failed = true;
+                }
+                error!("{}: {message}", self.path.display());
+                Err(StorageError::Database(message))
+            }
+        }
+    }
+
+    pub(super) fn has_uncommitted(&self) -> bool {
+        !self.store.staged.0.is_empty() || self.staged_level_data.is_some()
+    }
+
+    pub(super) fn has_pending_metadata(&self) -> bool {
+        self.retry_level_data.is_some()
     }
 
     fn settle_hold(&mut self, drive: Drive) {
@@ -467,17 +533,63 @@ impl Driver {
         }
     }
 
+    fn accept_write(&mut self, batch: WriteBatch) {
+        self.queued_writes.fetch_sub(1, Ordering::Relaxed);
+        if let Some(pressure) = &self.gameplay {
+            pressure.queued.fetch_sub(batch.as_bytes().len(), Ordering::Relaxed);
+        }
+        self.write(batch);
+    }
+
     fn write(&mut self, batch: WriteBatch) {
-        if self.is_held() || self.failure.is_some() {
+        if let Some(pressure) = &self.gameplay {
+            let (removed, added) = self.store.staged.apply_counted(&batch);
+            let before = pressure.staged.load(Ordering::Relaxed);
+            pressure.staged.store(before.saturating_add(added).saturating_sub(removed), Ordering::Relaxed);
+        } else if self.is_held() || self.failure.is_some() {
             self.store.overlay.apply(&batch);
         } else {
-            self.submit_write(batch);
+            self.submit_write(batch, None);
         }
     }
 
-    fn submit_write(&mut self, batch: WriteBatch) {
-        let ticket = self.store.db.write(batch.clone());
-        self.writes.push_back(Write { ticket, batch });
+    fn commit_epoch(&mut self, reply: Sender<StorageResult<()>>) {
+        let Some(pressure) = &self.gameplay else {
+            let _ = reply.send(Err(StorageError::Database("gameplay epochs are not enabled".into())));
+            return;
+        };
+        // Never mix an incomplete stage into an earlier checkpoint's retry.
+        if self.is_held() || self.failure.is_some() {
+            let _ = reply.send(Err(StorageError::Database("cannot commit gameplay epoch while storage is held or recovering".into())));
+            return;
+        }
+        let batch = self.store.staged.take_batch();
+        pressure.staged.store(0, Ordering::Relaxed);
+        let metadata = self.staged_level_data.take();
+        self.submit_write(batch, Some(EpochCompletion { reply, metadata }));
+    }
+
+    fn submit_write(&mut self, batch: WriteBatch, epoch: Option<EpochCompletion>) {
+        let ticket = if self.gameplay.is_some() {
+            self.store.db.write_with(batch.clone(), WriteOptions::synced())
+        } else {
+            self.store.db.write(batch.clone())
+        };
+        self.writes.push_back(Write { ticket, batch, epoch });
+    }
+
+    fn finish_write(&mut self, result: StorageResult<()>, batch: WriteBatch, epoch: Option<EpochCompletion>) {
+        match result {
+            Err(err) => self.fail(err.to_string(), Some((batch, epoch))),
+            Ok(()) => {
+                if let Some(EpochCompletion { reply, metadata }) = epoch {
+                    if let Some(metadata) = metadata {
+                        self.retry_level_data = Some(metadata);
+                    }
+                    let _ = reply.send(self.flush_committed_metadata());
+                }
+            }
+        }
     }
 
     fn write_overlay(&mut self) {
@@ -486,18 +598,19 @@ impl Driver {
         }
         let batch = self.store.overlay.take_batch();
         if !batch.is_empty() {
-            self.submit_write(batch);
+            self.submit_write(batch, None);
         }
     }
 
     pub(super) fn pending_writes(&self) -> usize {
-        self.writes.len() + self.store.overlay.0.len()
+        self.writes.len() + self.store.overlay.0.len() + self.store.staged.0.len()
+            + usize::from(self.staged_level_data.is_some()) + usize::from(self.retry_level_data.is_some())
     }
 
     pub(super) fn write_failure(&self) -> Option<WriteFailure> {
-        let failure = self.failure.as_ref()?;
+        let error = self.failure.as_ref().map(|failure| failure.error.clone()).or_else(|| self.metadata_error.clone())?;
         let mut unwritten = WriteFailure {
-            error: failure.error.clone(),
+            error,
             chunks: 0,
             records: 0,
             bytes: 0,
@@ -507,7 +620,7 @@ impl Driver {
             unwritten.records += 1;
             unwritten.bytes += key.len() + value;
         };
-        for (key, value) in &self.store.overlay.0 {
+        for (key, value) in self.store.overlay.0.iter().chain(&self.store.staged.0) {
             count(key, value.as_ref().map_or(0, Vec::len));
         }
         for op in self.writes.iter().flat_map(|write| write.batch.iter()) {
@@ -520,13 +633,19 @@ impl Driver {
     }
 
     /// Keeps `batch` and every write after it in the overlay, where reads find them, until the database accepts writes again.
-    fn fail(&mut self, error: String, batch: Option<WriteBatch>) {
+    fn fail(&mut self, error: String, batch: Option<(WriteBatch, Option<EpochCompletion>)>) {
         if let Hold::Settling { failed, .. } | Hold::Draining { failed } | Hold::Settled { failed } = &mut self.hold {
             *failed = true;
         }
         let mut unwritten = Overlay::default();
-        for batch in batch.into_iter().chain(self.writes.drain(..).map(|write| write.batch)) {
+        for (batch, epoch) in batch.into_iter().chain(self.writes.drain(..).map(|write| (write.batch, write.epoch))) {
             unwritten.apply(&batch);
+            if let Some(EpochCompletion { reply, metadata }) = epoch {
+                if let Some(metadata) = metadata {
+                    self.retry_level_data = Some(metadata);
+                }
+                let _ = reply.send(Err(StorageError::Database(error.clone())));
+            }
         }
         unwritten.0.extend(std::mem::take(&mut self.store.overlay.0));
         self.store.overlay = unwritten;
@@ -558,17 +677,27 @@ impl Driver {
         if let Some(failure) = self.write_failure().filter(|failure| failure.records > 0) {
             error!("{} was closed without saving everything: {failure} and lost now", self.path.display());
         }
+        if self.has_uncommitted() {
+            error!("{} closed with an incomplete gameplay epoch; pending gameplay changes were not committed", self.path.display());
+        }
+        if let Some(error) = &self.metadata_error {
+            error!("{} closed with unsaved level metadata: {error}", self.path.display());
+        }
         self.failure = None;
         self.store.overlay = Overlay::default();
+        self.store.staged = Overlay::default();
+        self.staged_level_data = None;
+        self.retry_level_data = None;
+        if let Some(pressure) = &self.gameplay {
+            pressure.staged.store(0, Ordering::Relaxed);
+        }
     }
 
     fn collect_writes(&mut self) {
         while let Some(write) = self.writes.front_mut() {
             let Some(result) = self.store.db.take(&mut write.ticket) else { break };
-            let batch = self.writes.pop_front().map(|write| write.batch);
-            if let Err(err) = result {
-                self.fail(err.to_string(), batch);
-            }
+            let Write { batch, epoch, .. } = self.writes.pop_front().expect("front write");
+            self.finish_write(result.map_err(database_error), batch, epoch);
         }
         if self.failure.as_ref().is_none_or(|failure| matches!(failure.recovery, Recovery::Writing))
             && let Some(err) = self.store.db.error().map(ToString::to_string)
@@ -597,7 +726,9 @@ impl Driver {
         if !held && self.writes.is_empty() && matches!(&self.failure, Some(Failure { recovery: Recovery::Writing, .. })) {
             if self.store.overlay.0.is_empty() {
                 self.failure = None;
-                info!("{} is being saved again, everything kept in memory was written", self.path.display());
+                if self.flush_committed_metadata().is_ok() {
+                    info!("{} is being saved again, all complete failed writes were retried", self.path.display());
+                }
             } else {
                 self.write_overlay();
             }
@@ -793,9 +924,12 @@ impl Driver {
                     });
                 }
                 Request::Write(batch) => {
-                    self.queued_writes.fetch_sub(1, Ordering::Relaxed);
                     self.keep_unreadable_chunks();
-                    self.write(batch);
+                    self.accept_write(batch);
+                }
+                Request::CommitEpoch(reply) => {
+                    self.keep_unreadable_chunks();
+                    self.commit_epoch(reply);
                 }
                 Request::LevelData(data) => self.save_level_data(&data),
                 Request::Player { uuid, reply } => {
@@ -1116,7 +1250,7 @@ impl Driver {
                 Poll::Pending => self.step_blocking(),
             }
         }
-        for (key, value) in &self.store.overlay.0 {
+        for (key, value) in self.store.overlay.0.iter().chain(&self.store.staged.0) {
             let Some(position) = chunk_position(id, key) else { continue };
             match value {
                 Some(_) => positions.insert(position),
@@ -1158,10 +1292,9 @@ impl Driver {
     }
 
     fn wait_for_writes(&mut self) {
-        while let Some(Write { ticket, batch }) = self.writes.pop_front() {
-            if let Err(err) = self.wait(ticket) {
-                self.fail(err.to_string(), Some(batch));
-            }
+        while let Some(Write { ticket, batch, epoch }) = self.writes.pop_front() {
+            let result = self.wait(ticket);
+            self.finish_write(result, batch, epoch);
         }
     }
 
@@ -1169,7 +1302,16 @@ impl Driver {
         self.submit();
         self.wait_for_writes();
         self.recover_blocking();
-        self.write_failure().map_or(Ok(()), |failure| Err(StorageError::Database(failure.to_string())))
+        if !self.is_held() && self.failure.is_none() {
+            self.flush_committed_metadata()?;
+        }
+        if let Some(failure) = self.write_failure() {
+            return Err(StorageError::Database(failure.to_string()));
+        }
+        if self.has_uncommitted() {
+            return Err(StorageError::Database("gameplay epoch has uncommitted data; capture a complete checkpoint before flushing".into()));
+        }
+        Ok(())
     }
 
     #[tracing::instrument(name = "level", skip_all)]

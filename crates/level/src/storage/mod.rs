@@ -7,7 +7,7 @@ use bevy_leveldb::compressor::{RawDeflateCompressor, ZlibCompressor};
 use bevy_leveldb::{Drive, ErrorKind, Files, LevelDb, MemFiles, Options, Property, WriteBatch};
 use bevy_tasks::AsyncComputeTaskPool;
 use chorus_block::block_registry::BlockRegistry;
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use driver::{Driver, Reopen, Request};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
@@ -79,6 +79,20 @@ pub type StorageResult<T> = Result<T, StorageError>;
 const BLOCK_SIZE: usize = 32 * 1024;
 const MAX_PARALLEL_PARTS: usize = 4;
 const BLOOM_BITS_PER_KEY: u32 = 10;
+// Soft scheduling threshold: never discard data to stay under it.
+const GAMEPLAY_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct EpochPressure {
+    queued: AtomicUsize,
+    staged: AtomicUsize,
+}
+
+impl EpochPressure {
+    fn needs_checkpoint(&self) -> bool {
+        self.queued.load(Ordering::Relaxed).saturating_add(self.staged.load(Ordering::Relaxed)) >= GAMEPLAY_CHECKPOINT_BYTES
+    }
+}
 
 pub struct StorageRequestsTask;
 
@@ -190,6 +204,7 @@ pub struct StorageHandle {
     codec: Arc<ChunkCodec>,
     requests: Mutex<Option<Sender<Request>>>,
     queued_writes: Arc<AtomicUsize>,
+    gameplay: Option<Arc<EpochPressure>>,
 }
 
 impl StorageHandle {
@@ -231,6 +246,28 @@ impl StorageHandle {
         }
     }
 
+    pub fn is_gameplay(&self) -> bool {
+        self.gameplay.is_some()
+    }
+
+    /// Requests an earlier complete checkpoint when staged + queued data grows.
+    /// This is not a hard limit and never drops pending writes.
+    pub fn needs_checkpoint(&self) -> bool {
+        self.gameplay.as_ref().is_some_and(|pressure| pressure.needs_checkpoint())
+    }
+
+    /// Place a marker after a coherent gameplay capture. Receipt resolves after
+    /// the atomic batch's synced write and separate level metadata write, or
+    /// reports an error. The caller must not commit a partially captured world.
+    pub fn commit_epoch(&self) -> StorageResult<Receiver<StorageResult<()>>> {
+        if !self.is_gameplay() {
+            return Err(StorageError::Database("gameplay epochs are not enabled for this storage".into()));
+        }
+        let (reply, receipt) = bounded(1);
+        self.enqueue(Request::CommitEpoch(reply))?;
+        Ok(receipt)
+    }
+
     /// A successful result means the batch is enqueued, not yet durable.
     pub fn write_actors(&self, batch: ActorBatch) -> StorageResult<()> {
         self.write(batch.into_writes())
@@ -259,10 +296,17 @@ impl StorageHandle {
         if batch.is_empty() {
             return Ok(());
         }
+        let bytes = batch.as_bytes().len();
+        if let Some(pressure) = &self.gameplay {
+            pressure.queued.fetch_add(bytes, Ordering::Relaxed);
+        }
         self.queued_writes.fetch_add(1, Ordering::Relaxed);
         let result = self.enqueue(Request::Write(batch));
         if result.is_err() {
             self.queued_writes.fetch_sub(1, Ordering::Relaxed);
+            if let Some(pressure) = &self.gameplay {
+                pressure.queued.fetch_sub(bytes, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -314,10 +358,8 @@ impl StorageHandle {
             .unwrap_or(0)
     }
 
-    pub fn save_level_data(&self, data: LevelData) {
-        if let Err(err) = self.enqueue(Request::LevelData(Box::new(data))) {
-            warn!("could not queue level metadata for saving: {err}");
-        }
+    pub fn save_level_data(&self, data: LevelData) -> StorageResult<()> {
+        self.enqueue(Request::LevelData(Box::new(data)))
     }
 }
 
@@ -342,6 +384,14 @@ impl Deref for LevelStorage {
 
 impl LevelStorage {
     pub fn open(path: impl AsRef<Path>, registry: &BlockRegistry, compression_level: u8) -> StorageResult<Self> {
+        Self::open_with_mode(path, registry, compression_level, false)
+    }
+
+    pub fn open_gameplay(path: impl AsRef<Path>, registry: &BlockRegistry, compression_level: u8) -> StorageResult<Self> {
+        Self::open_with_mode(path, registry, compression_level, true)
+    }
+
+    fn open_with_mode(path: impl AsRef<Path>, registry: &BlockRegistry, compression_level: u8, gameplay: bool) -> StorageResult<Self> {
         let path = path.as_ref().to_path_buf();
         let db_path = path.join("db");
         std::fs::create_dir_all(&db_path)?;
@@ -352,7 +402,7 @@ impl LevelStorage {
         }
         let db = LevelDb::open(&db_path, options(compression_level).create_if_missing(true)).map_err(database_error)?;
         let reopen = Box::new(move || LevelDb::open(&db_path, options(compression_level)).map_err(database_error));
-        Self::with_database(db, path, false, reopen, registry)
+        Self::with_database_mode(db, path, false, reopen, registry, gameplay)
     }
 
     /// Opens a copy of the given database files, named as in a world's `db` folder. Nothing is read from or written to disk, and there is no level data.
@@ -368,7 +418,11 @@ impl LevelStorage {
         Self::with_database(reopen()?, name, true, reopen, registry)
     }
 
-    fn with_database(mut db: LevelDb, path: PathBuf, in_memory: bool, reopen: Reopen, registry: &BlockRegistry) -> StorageResult<Self> {
+    fn with_database(db: LevelDb, path: PathBuf, in_memory: bool, reopen: Reopen, registry: &BlockRegistry) -> StorageResult<Self> {
+        Self::with_database_mode(db, path, in_memory, reopen, registry, false)
+    }
+
+    fn with_database_mode(mut db: LevelDb, path: PathBuf, in_memory: bool, reopen: Reopen, registry: &BlockRegistry, gameplay: bool) -> StorageResult<Self> {
         db.set_queue_writes(true);
         let opened = db.property(Property::NumFilesAtLevel(0));
         db.wait(opened).map_err(database_error)?;
@@ -377,13 +431,15 @@ impl LevelStorage {
         let (sender, requests) = unbounded();
         let codec = Arc::new(ChunkCodec::new(registry, sink));
         let queued_writes = Arc::new(AtomicUsize::new(0));
-        let driver = Driver::new(db, path.clone(), in_memory, reopen, codec.clone(), queued_writes.clone(), requests, reports);
+        let gameplay = gameplay.then(|| Arc::new(EpochPressure::default()));
+        let driver = Driver::new(db, path.clone(), in_memory, reopen, codec.clone(), queued_writes.clone(), requests, reports, gameplay.clone());
         let handle = Arc::new(StorageHandle {
             path,
             in_memory,
             codec,
             requests: Mutex::new(Some(sender)),
             queued_writes,
+            gameplay,
         });
         Ok(Self { handle, driver })
     }
@@ -393,7 +449,7 @@ impl LevelStorage {
     }
 
     pub fn is_abandoned(&self) -> bool {
-        Arc::strong_count(&self.handle) == 1 && !self.has_work()
+        Arc::strong_count(&self.handle) == 1 && !self.has_work() && !self.driver.has_uncommitted() && !self.driver.has_pending_metadata()
     }
 
     pub fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
