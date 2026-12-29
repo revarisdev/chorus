@@ -372,7 +372,7 @@ pub fn transmit_pending_chunks(
         order_sub_chunk_requests(&mut delivery.sub_chunk_requests, &view, chunk_column(transform.position));
         let dimension_entity = level.entity(view.dimension);
         let entity_bytes = |chunk: (i32, i32), sub_y: Option<i8>| block_entities.bytes(dimension_entity, chunk, sub_y);
-        let released = release_sub_chunks(&mut session, dimension, cache.as_deref_mut(), &mut delivery.sub_chunk_requests, config.cache, budget, &entity_bytes);
+        let released = release_sub_chunks(&mut session, dimension, cache.as_deref_mut(), &mut delivery.sub_chunk_requests, budget, &entity_bytes);
 
         let network_dimension = state.network_dimension;
         let mut sent = Vec::new();
@@ -451,7 +451,6 @@ fn release_sub_chunks(
     dimension: &Dimension,
     mut cache: Option<&mut ClientBlobCache>,
     requests: &mut Vec<SubChunkRequest>,
-    cache_enabled: bool,
     budget: usize,
     entity_bytes: EntityBytes,
 ) -> usize {
@@ -459,6 +458,8 @@ fn release_sub_chunks(
     while released < budget
         && let Some(request) = requests.pop()
     {
+        let mut entries = sub_chunk_entries(&request, dimension, entity_bytes);
+        let cache_enabled = cache_sub_chunk_entries(&mut entries, cache.as_deref_mut());
         session.send(BedrockProtocol::SubChunkPacket(
             SubChunkPacket {
                 cache_enabled,
@@ -468,7 +469,7 @@ fn release_sub_chunks(
                     y: request.center.1,
                     z: request.center.2,
                 },
-                sub_chunk_data: sub_chunk_entries(&request, dimension, cache.as_deref_mut(), entity_bytes),
+                sub_chunk_data: entries,
             }
             .into(),
         ));
@@ -477,11 +478,11 @@ fn release_sub_chunks(
     released
 }
 
-fn sub_chunk_entries(request: &SubChunkRequest, dimension: &Dimension, mut cache: Option<&mut ClientBlobCache>, entity_bytes: EntityBytes) -> Vec<SubChunkDataEntry<BedrockProtocol>> {
+fn sub_chunk_entries(request: &SubChunkRequest, dimension: &Dimension, entity_bytes: EntityBytes) -> Vec<SubChunkDataEntry<BedrockProtocol>> {
     let entries: Vec<_> = request
         .offsets
         .iter()
-        .map(|offset| sub_chunk_entry(request.center, offset, dimension, cache.as_deref_mut(), entity_bytes))
+        .map(|offset| sub_chunk_entry(request.center, offset, dimension, entity_bytes))
         .collect();
 
     let refused = entries
@@ -494,26 +495,36 @@ fn sub_chunk_entries(request: &SubChunkRequest, dimension: &Dimension, mut cache
     entries
 }
 
-fn sub_chunk_entry(center: (i32, i32, i32), offset: &SubChunkPosOffset, dimension: &Dimension, cache: Option<&mut ClientBlobCache>, entity_bytes: EntityBytes) -> SubChunkDataEntry<BedrockProtocol> {
-    let (result, data, ((height_map_type, height_map), (render_height_map_type, render_height_map))) = look_up_sub_chunk(center, offset, dimension, entity_bytes);
-    let (blob_id, serialized_sub_chunk) = match (data, cache) {
-        (Some(data), Some(cache)) => {
-            let id = blob_id(&data);
+/// Choose one representation for the whole response, after checking that every new blob fits.
+/// Inline fallback must leave previously advertised blobs available to the client's miss reports.
+fn cache_sub_chunk_entries(entries: &mut [SubChunkDataEntry<BedrockProtocol>], cache: Option<&mut ClientBlobCache>) -> bool {
+    let Some(cache) = cache else { return false };
+    let ids: Vec<_> = entries.iter().map(|entry| entry.serialized_sub_chunk.as_deref().map(blob_id)).collect();
+    if !cache.has_room_for(ids.iter().flatten().copied()) {
+        return false;
+    }
+
+    for (entry, id) in entries.iter_mut().zip(ids) {
+        if let (Some(id), Some(data)) = (id, entry.serialized_sub_chunk.take()) {
             cache.track(&[(id, Arc::from(data))]);
-            (Some(id), None)
+            entry.blob_id = Some(id);
         }
-        (data, _) => (None, data),
-    };
+    }
+    true
+}
+
+fn sub_chunk_entry(center: (i32, i32, i32), offset: &SubChunkPosOffset, dimension: &Dimension, entity_bytes: EntityBytes) -> SubChunkDataEntry<BedrockProtocol> {
+    let (result, data, ((height_map_type, height_map), (render_height_map_type, render_height_map))) = look_up_sub_chunk(center, offset, dimension, entity_bytes);
 
     SubChunkDataEntry {
         sub_chunk_pos_offset: offset.clone(),
         sub_chunk_request_result: result,
-        serialized_sub_chunk,
+        serialized_sub_chunk: data,
         height_map_data_type: height_map_type,
         height_map_data: height_map,
         render_height_map_data_type: render_height_map_type,
         render_height_map_data: render_height_map,
-        blob_id,
+        blob_id: None,
     }
 }
 
@@ -775,6 +786,138 @@ mod tests {
 
     fn sent(world: &World, id: Entity) -> usize {
         world.get::<ChunkView>(id).unwrap().sent.len()
+    }
+
+    fn queue_ground_subchunks(world: &mut World, player: Entity) {
+        world.get_mut::<ChunkView>(player).unwrap().sent.insert((0, 0));
+        let mut request = sub_chunk_request(ALTERNATING.0, 0, 0);
+        for offset_y in [0, -1, 1] {
+            request.offsets.push(SubChunkPosOffset { offset_x: 0, offset_y, offset_z: 0 });
+        }
+        world.get_mut::<ChunkDelivery>(player).unwrap().sub_chunk_requests.push(request);
+    }
+
+    fn sent_subchunks(world: &World, player: Entity) -> &SubChunkPacket<BedrockProtocol> {
+        world
+            .get::<Session>(player)
+            .unwrap()
+            .queued()
+            .iter()
+            .find_map(|packet| match packet {
+                BedrockProtocol::SubChunkPacket(packet) => Some(packet.as_ref()),
+                _ => None,
+            })
+            .expect("subchunk response")
+    }
+
+    #[test]
+    fn subchunk_response_uses_the_negotiated_cache_and_server_config() {
+        use crate::world::chunks::blob_cache::handle_cache_status;
+        use bedrock::protocol::v662::packets::ClientCacheStatusPacket;
+        use bevy_ecs::system::RunSystemOnce;
+
+        for server_cache in [false, true] {
+            let mut app = streaming_app(&[]);
+            app.add_message::<PacketReceived<ClientCacheStatusPacket>>();
+            let world = app.world_mut();
+            for mut dimension in world.query::<&mut Dimension>().iter_mut(world) {
+                dimension.insert_chunk(0, 0, Column::with_ground(4).chunk);
+            }
+            world.resource_mut::<NetworkConfig>().chunks.cache = server_cache;
+            world.resource_mut::<NetworkConfig>().chunks.subchunks = true;
+            let opted_in = stream_player(world, &[], false);
+            let opted_out = stream_player(world, &[], false);
+            for (entity, is_cache_supported) in [(opted_in, true), (opted_out, false)] {
+                world.write_message(PacketReceived {
+                    entity,
+                    sequence: 1,
+                    packet: ClientCacheStatusPacket { is_cache_supported },
+                });
+                queue_ground_subchunks(world, entity);
+            }
+            world.run_system_once(handle_cache_status).unwrap();
+            assert!(world.get::<ClientBlobCache>(opted_in).is_some());
+            assert!(world.get::<ClientBlobCache>(opted_out).is_none());
+            transmit(world);
+
+            let cached = sent_subchunks(world, opted_in);
+            let plain = sent_subchunks(world, opted_out);
+            assert_eq!(cached.cache_enabled, server_cache);
+            assert!(!plain.cache_enabled);
+            assert_eq!(cached.sub_chunk_data.len(), 3);
+            assert_eq!(plain.sub_chunk_data.len(), 3);
+            for (a, b) in cached.sub_chunk_data.iter().zip(&plain.sub_chunk_data) {
+                assert_eq!(a.sub_chunk_request_result, b.sub_chunk_request_result);
+                assert!(b.blob_id.is_none());
+                if let Some(data) = &b.serialized_sub_chunk {
+                    if server_cache {
+                        assert_eq!(a.blob_id, Some(blob_id(data)));
+                        assert!(a.serialized_sub_chunk.is_none());
+                    } else {
+                        assert!(a.blob_id.is_none());
+                        assert_eq!(a.serialized_sub_chunk.as_ref(), Some(data));
+                    }
+                } else {
+                    assert!(a.blob_id.is_none());
+                    assert!(a.serialized_sub_chunk.is_none());
+                }
+            }
+            assert_eq!(plain.sub_chunk_data[0].sub_chunk_request_result, SubChunkRequestResult::Success);
+            assert_eq!(plain.sub_chunk_data[1].sub_chunk_request_result, SubChunkRequestResult::Success);
+            assert_eq!(plain.sub_chunk_data[2].sub_chunk_request_result, SubChunkRequestResult::SuccessAllAir);
+        }
+    }
+
+    #[test]
+    fn subchunk_response_falls_back_as_a_whole_when_cache_room_is_insufficient() {
+        use crate::world::chunks::blob_cache::handle_blob_status;
+        use bedrock::protocol::v1001::packets::ClientCacheBlobStatusPacket;
+        use bevy_ecs::system::RunSystemOnce;
+
+        let mut app = streaming_app(&[]);
+        app.add_message::<PacketReceived<ClientCacheBlobStatusPacket>>();
+        let world = app.world_mut();
+        for mut dimension in world.query::<&mut Dimension>().iter_mut(world) {
+            dimension.insert_chunk(0, 0, Column::with_ground(4).chunk);
+        }
+        world.resource_mut::<NetworkConfig>().chunks.cache = true;
+        world.resource_mut::<NetworkConfig>().chunks.subchunks = true;
+        let player = stream_player(world, &[], false);
+        let mut cache = ClientBlobCache::default();
+        let prior: Arc<[u8]> = Arc::from(b"previously advertised blob".as_slice());
+        let prior_id = blob_id(&prior);
+        cache.track(&[(prior_id, prior.clone())]);
+        let mut counter = 0u64;
+        while cache.has_room(2) {
+            let data: Arc<[u8]> = Arc::from(counter.to_le_bytes());
+            cache.track(&[(blob_id(&data), data)]);
+            counter += 1;
+        }
+        assert!(cache.has_room(1));
+        world.entity_mut(player).insert(cache);
+        queue_ground_subchunks(world, player);
+        transmit(world);
+
+        let packet = sent_subchunks(world, player);
+        assert!(!packet.cache_enabled);
+        assert_eq!(packet.sub_chunk_data.len(), 3);
+        assert!(packet.sub_chunk_data.iter().all(|entry| entry.blob_id.is_none()));
+        let first = packet.sub_chunk_data[0].serialized_sub_chunk.as_ref().unwrap();
+        let second = packet.sub_chunk_data[1].serialized_sub_chunk.as_ref().unwrap();
+        assert_ne!(blob_id(first), blob_id(second));
+        assert!(packet.sub_chunk_data[2].serialized_sub_chunk.is_none());
+        assert!(world.get::<ClientBlobCache>(player).unwrap().has_room(1), "inline fallback must reserve no slots");
+
+        world.write_message(PacketReceived {
+            entity: player,
+            sequence: 1,
+            packet: ClientCacheBlobStatusPacket { missing_blobs: vec![prior_id], obtained_blobs: Vec::new() },
+        });
+        world.run_system_once(handle_blob_status).unwrap();
+        assert!(world.get::<Session>(player).unwrap().queued().iter().any(|packet| {
+            matches!(packet, BedrockProtocol::ClientCacheMissResponsePacket(packet)
+                if packet.missing_blobs.iter().any(|blob| blob.blob_id == prior_id && blob.blob_data.as_slice() == prior.as_ref()))
+        }));
     }
 
     #[test]

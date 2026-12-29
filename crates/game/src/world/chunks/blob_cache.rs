@@ -7,7 +7,7 @@ use bedrock::protocol::v662::packets::MissingBlobEntry;
 use bedrock::protocol::v1001::packets::ClientCacheBlobStatusPacket;
 use bevy_ecs::message::MessageReader;
 use bevy_ecs::prelude::{Commands, Component, Query};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::debug;
 use xxhash_rust::xxh64::xxh64;
@@ -33,6 +33,12 @@ impl ClientBlobCache {
     /// Whether another chunk's worth of blobs fits. When it doesn't, send that chunk the old way.
     pub fn has_room(&self, blobs: usize) -> bool {
         self.pending.len() + blobs <= MAX_PENDING_BLOBS
+    }
+
+    /// Capacity for a complete response; duplicates and already advertised ids need no new slots.
+    pub(super) fn has_room_for(&self, ids: impl Iterator<Item = u64>) -> bool {
+        let new_ids: HashSet<_> = ids.filter(|id| !self.pending.contains_key(id)).collect();
+        self.has_room(new_ids.len())
     }
 
     /// Remembers the blobs of one chunk until the client says it has them.
@@ -119,6 +125,24 @@ mod tests {
         cache.obtained(shared.0);
         assert!(cache.get(shared.0).is_none());
         assert_eq!(cache.pending.len(), 1);
+    }
+
+    #[test]
+    fn room_for_a_response_counts_only_unique_new_ids_and_recovers() {
+        let mut cache = ClientBlobCache::default();
+        let data: Arc<[u8]> = Arc::from([0u8]);
+        let last = (MAX_PENDING_BLOBS - 1) as u64;
+        for id in 0..last {
+            cache.track(&[(id, data.clone())]);
+        }
+        assert!(cache.has_room_for([0, last, last].into_iter()));
+        assert!(!cache.has_room_for([last, last + 1].into_iter()));
+        cache.track(&[(last, data.clone())]);
+        assert!(cache.has_room_for([0, last].into_iter()));
+        assert!(!cache.has_room_for([last + 1].into_iter()));
+        cache.obtained(0);
+        assert!(cache.has_room_for([last + 1, last + 1].into_iter()));
+        assert!(cache.get(last).is_some(), "releasing another id preserves the previous blob");
     }
 
     #[test]
