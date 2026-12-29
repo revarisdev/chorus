@@ -3,7 +3,7 @@ use crate::core::config::AppConfigExt;
 use crate::protocol::{BedrockProtocol, PacketRoutingAppExt};
 use crate::schedule::{BlockStage, Blocks, DimensionStage, Dimensions, Finish, FinishStage, PlayerStage, Players, Receive, ReceiveStage};
 use crate::{Priority, Scheduler};
-use bedrock::protocol::v662::packets::ClientCacheStatusPacket;
+use bedrock::protocol::v662::packets::{ClientCacheStatusPacket, NetworkStackLatencyPacket};
 use bedrock::protocol::v712::packets::ServerBoundLoadingScreenPacket;
 use bedrock::protocol::v1001::packets::ClientCacheBlobStatusPacket;
 use bedrock::protocol::v1001::packets::SubChunkRequestPacket;
@@ -49,6 +49,7 @@ impl Plugin for WorldPlugin {
         app.add_message::<crate::player::wear::ItemWearRequest>()
             .route_packet::<ClientCacheStatusPacket>()
             .route_packet::<ServerBoundLoadingScreenPacket>()
+            .route_packet::<NetworkStackLatencyPacket>()
             .route_packet::<ClientCacheBlobStatusPacket>()
             .route_packet::<SubChunkRequestPacket<BedrockProtocol>>()
             .add_observer(chunks::net::track_world_state)
@@ -56,6 +57,7 @@ impl Plugin for WorldPlugin {
             .add_systems(Receive, chunks::blob_cache::handle_cache_status.in_set(ReceiveStage::Connect))
             .add_systems(Receive, chunks::blob_cache::handle_blob_status.in_set(ReceiveStage::Decode))
             .add_systems(Receive, chunks::net::handle_loading_screens.in_set(ReceiveStage::Decode))
+            .add_systems(Receive, chunks::net::handle_chunk_marker_answers.in_set(ReceiveStage::Decode))
             .add_systems(
                 Dimensions,
                 (chunks::net::send_dimension_switches, chunks::net::send_view_updates).chain().in_set(chunks::ChunkStage::Notify),
