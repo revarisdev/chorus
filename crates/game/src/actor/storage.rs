@@ -363,16 +363,31 @@ fn identifier(nbt: &nbtx::Value) -> Option<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Gone {
-    Delete,
-    Keep,
+enum Snapshot {
+    All,
+    Moves,
+    ItemsAndMoves,
 }
 
-fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch, gone: Gone) -> Vec<i64> {
+// Without a live entity there is no reliable kind to inspect. Conservatively
+// include an existing tombstone when settling item changes across chunk borders.
+fn item_or_tombstone(world: &World, actor: &ListedActor) -> bool {
+    is_item_or_gone(world, actor.entity, actor.stored_id.is_some())
+}
+
+fn is_item_or_gone(world: &World, id: Entity, persisted: bool) -> bool {
+    match world.get_entity(id) {
+        Ok(entity) => entity.contains::<crate::item::item_entity::ItemEntity>() || (persisted && (entity.contains::<Dead>() || entity.contains::<Despawn>())),
+        Err(_) => persisted,
+    }
+}
+
+fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch, snapshot: Snapshot) -> Vec<i64> {
     let mut ids = actors.unknown().to_vec();
     actors.retain_mut(|actor| {
         let previous = actor.stored_id;
-        if gone == Gone::Keep && !world.get_resource::<CrossedActors>().is_some_and(|crossed| crossed.0.contains(&actor.entity)) {
+        let settle = snapshot == Snapshot::All || (snapshot == Snapshot::ItemsAndMoves && item_or_tombstone(world, actor));
+        if !settle && !world.get_resource::<CrossedActors>().is_some_and(|crossed| crossed.0.contains(&actor.entity)) {
             // This batch publishes membership moves, not an unrelated partial
             // snapshot. In particular, never save one half of a merged stack.
             ids.extend(previous);
@@ -381,7 +396,7 @@ fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch,
         match write_actor(world, actor.entity, batch) {
             Some(Ok(id)) => actor.stored_id = Some(id),
             Some(Err(err)) => error!("failed to save actor {:?}: {err}", actor.entity),
-            None if gone == Gone::Delete => actor.stored_id = None,
+            None if settle => actor.stored_id = None,
             None => {}
         }
         if previous != actor.stored_id
@@ -412,22 +427,26 @@ fn write_actor(world: &World, entity: Entity, batch: &mut ActorBatch) -> Option<
     Some(encode())
 }
 
-fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, selected: fn(&ChunkActors) -> bool, gone: Gone) {
-    let chunks: Vec<ChunkAddress> = world
-        .query::<&Dimension>()
-        .iter(world)
-        .flat_map(|dimension| {
+fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, snapshot: Snapshot) {
+    let chunks: Vec<ChunkAddress> = levels::dimensions(world).into_iter().flat_map(|dimension| {
             let id = dimension.id();
             dimension
                 .loaded_chunks()
-                .filter(|(_, chunk)| selected(chunk.actors()))
+                .filter(|(_, chunk)| {
+                    let actors = chunk.actors();
+                    match snapshot {
+                        Snapshot::All => actors.needs_save(),
+                        Snapshot::Moves => actors.is_loaded() && actors.has_crossed(),
+                        Snapshot::ItemsAndMoves => actors.is_loaded() && (actors.has_crossed() || actors.iter().any(|actor| item_or_tombstone(world, actor))),
+                    }
+                })
                 .map(move |((x, z), _)| ChunkAddress { dimension: id, x, z })
         })
         .collect();
     for chunk in chunks {
         let Some(dimension) = chunk.storage_dimension() else { continue };
         let Some(mut actors) = chunk_actors_mut(world, chunk, std::mem::take) else { continue };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_actors(world, &mut actors, batch, gone)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_actors(world, &mut actors, batch, snapshot)));
         let ids = match result {
             Ok(ids) => ids,
             Err(payload) => {
@@ -471,15 +490,20 @@ pub fn save_unloaded_actors(world: &mut World) {
     });
     world.resource_mut::<UnlistedActors>().0 = unlisted;
 
+    // If a real item (or an unidentified old tombstone) is about to be saved,
+    // commit ground-item quantities and their consumed counterparts in other
+    // loaded chunks in the same batch. A partial merged stack is never a snapshot.
+    let sync_items = unloaded.iter().any(|(_, actors)| actors.iter().any(|actor| item_or_tombstone(world, actor)))
+        || world.get_resource::<CrossedActors>().is_some_and(|crossed| crossed.0.iter().any(|&entity| is_item_or_gone(world, entity, true)));
     let mut batch = ActorBatch::default();
     for (chunk, actors) in &mut unloaded {
         if let Some(dimension) = chunk.storage_dimension() {
             if actors.needs_save() {
-                let ids = write_actors(world, actors, &mut batch, Gone::Delete);
+                let ids = write_actors(world, actors, &mut batch, Snapshot::All);
                 batch.put_chunk(dimension, chunk.x, chunk.z, &ids);
             } else if !actors.is_loaded() && !actors.is_empty() {
                 let mut waiting = world.resource_mut::<ActorLoading>().waiting_saves.remove(chunk).unwrap_or_default();
-                waiting.ids.extend(write_actors(world, actors, &mut waiting.batch, Gone::Delete));
+                waiting.ids.extend(write_actors(world, actors, &mut waiting.batch, Snapshot::All));
                 let mut loading = world.resource_mut::<ActorLoading>();
                 loading.waiting_saves.insert(*chunk, waiting);
                 loading.request(&storage, dimension, *chunk);
@@ -491,9 +515,11 @@ pub fn save_unloaded_actors(world: &mut World) {
             }
         }
     }
-    save_loaded_chunks(world, &mut batch, |actors| actors.is_loaded() && actors.has_crossed(), Gone::Keep);
+    save_loaded_chunks(world, &mut batch, if sync_items { Snapshot::ItemsAndMoves } else { Snapshot::Moves });
     storage.write_actors(batch);
-    if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() { crossed.0.clear(); }
+    if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() {
+        crossed.0.clear();
+    }
 }
 
 pub fn finish_actor_loads(world: &mut World) {
@@ -536,9 +562,11 @@ pub fn save_all_actors(world: &mut World) {
     save_unloaded_actors(world);
     list_actors(world);
     let mut batch = ActorBatch::default();
-    save_loaded_chunks(world, &mut batch, ChunkActors::needs_save, Gone::Delete);
+    save_loaded_chunks(world, &mut batch, Snapshot::All);
     storage.write_actors(batch);
-    if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() { crossed.0.clear(); }
+    if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() {
+        crossed.0.clear();
+    }
 }
 
 pub fn chunk_actor_systems() -> ScheduleConfigs<ScheduleSystem> {
