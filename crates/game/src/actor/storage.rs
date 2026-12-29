@@ -13,7 +13,7 @@ use bevy_ecs::prelude::{Component, Entity, IntoScheduleConfigs, Res, Resource, W
 use bevy_ecs::schedule::ScheduleConfigs;
 use bevy_ecs::system::ScheduleSystem;
 use bevy_ecs::world::DeferredWorld;
-use chorus_level::storage::{ActorBatch, EntitiesResult, StorageHandle, StorageResult, StoredActors};
+use chorus_level::storage::{ActorBatch, EntitiesResult, StorageError, StorageHandle, StorageResult, StoredActors};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -26,6 +26,37 @@ pub type LoadActor = fn(&mut World, &nbtx::Value, DimensionId) -> Option<Entity>
 #[derive(Component, Clone, Copy, Debug)]
 #[component(on_add = queue_unlisted)]
 pub struct ActorIdentifier(pub &'static str);
+
+// A third-party Bedrock world may use a record key different from the NBT UniqueID.
+// Preserve that key and unknown top-level fields, not clocks from the last load.
+#[derive(Component)]
+struct ImportedActor {
+    key: i64,
+    extra: nbtx::Compound,
+}
+
+impl ImportedActor {
+    fn new(key: i64, source: nbtx::Value, canonical: Option<nbtx::Value>) -> Self {
+        const TRANSIENT: [&str; 7] = ["Air", "AttackTime", "DeathTime", "FallDistance", "Fire", "HurtTime", "PortalCooldown"];
+        let nbtx::Value::Compound(mut extra) = source else { return Self { key, extra: nbtx::Compound::new() } };
+        let canonical = canonical.as_ref().and_then(nbtx::Value::as_compound);
+        extra.retain(|name, _| !canonical.is_some_and(|tag| tag.contains_key(name)) && !TRANSIENT.iter().any(|tag| name == tag));
+        Self { key, extra }
+    }
+
+    fn complete(&self, output: &mut nbtx::Value) {
+        if let nbtx::Value::Compound(fields) = output {
+            for (name, value) in &self.extra {
+                if !fields.contains_key(name) {
+                    fields.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct CrossedActors(HashSet<Entity>);
 
 #[derive(Resource, Default)]
 pub struct UnlistedActors(Vec<Entity>);
@@ -75,6 +106,7 @@ pub struct ActorLoading {
     queued: HashSet<ChunkAddress>,
     requested: HashSet<ChunkAddress>,
     waiting_saves: HashMap<ChunkAddress, WaitingSave>,
+    retry: HashMap<ChunkAddress, (Instant, Duration)>,
     sink: Sender<EntitiesResult>,
     replies: Receiver<EntitiesResult>,
 }
@@ -87,6 +119,7 @@ impl Default for ActorLoading {
             queued: HashSet::new(),
             requested: HashSet::new(),
             waiting_saves: HashMap::new(),
+            retry: HashMap::new(),
             sink,
             replies,
         }
@@ -96,11 +129,11 @@ impl Default for ActorLoading {
 impl ActorLoading {
     pub fn is_pending(&self, dimension: DimensionId, x: i32, z: i32) -> bool {
         let chunk = ChunkAddress { dimension, x, z };
-        self.queued.contains(&chunk) || self.requested.contains(&chunk)
+        self.queued.contains(&chunk) || self.requested.contains(&chunk) || self.retry.contains_key(&chunk)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty() && self.requested.is_empty()
+        self.queue.is_empty() && self.requested.is_empty() && self.retry.is_empty()
     }
 
     fn push(&mut self, chunk: ChunkAddress) {
@@ -153,6 +186,10 @@ pub fn list_actors(world: &mut World) {
         if chunk_actors_mut(world, target, |actors| actors.is_loaded()) == Some(true)
             && let Some(actor) = chunk_actors_mut(world, held, |actors| actors.leave(entity)).flatten()
         {
+            if actor.stored_id.is_some() {
+                world.init_resource::<CrossedActors>();
+                world.resource_mut::<CrossedActors>().0.insert(entity);
+            }
             chunk_actors_mut(world, target, |actors| actors.enter(actor));
         }
     }
@@ -165,7 +202,8 @@ pub fn list_actors(world: &mut World) {
 }
 
 fn default_storage(world: &World) -> Option<Arc<StorageHandle>> {
-    levels::default_level(world).storage().cloned()
+    let level = world.get_resource::<crate::level::DefaultLevel>()?;
+    world.get::<crate::level::Level>(level.0)?.storage().cloned()
 }
 
 fn chunk_actors_mut<T>(world: &mut World, chunk: ChunkAddress, change: impl FnOnce(&mut ChunkActors) -> T) -> Option<T> {
@@ -182,6 +220,17 @@ fn awaits_actors(world: &World, chunk: ChunkAddress) -> bool {
 pub fn load_chunk_actors(world: &mut World) {
     world.init_resource::<ActorLoading>();
     let storage = default_storage(world);
+    collect_available(world, storage.is_some());
+    let Some(storage) = storage else { return };
+    queue_retries(world);
+    for _ in 0..ACTOR_LOADS_PER_TICK {
+        let Some(chunk) = world.resource_mut::<ActorLoading>().pop() else { break };
+        request_actors(world, &storage, chunk);
+    }
+    spawn_stored_actors(world, &storage);
+}
+
+fn collect_available(world: &mut World, has_storage: bool) {
     let available: Vec<ChunkAddress> = world
         .query::<&mut Dimension>()
         .iter_mut(world)
@@ -191,30 +240,38 @@ pub fn load_chunk_actors(world: &mut World) {
         })
         .collect();
     for chunk in available {
-        if storage.is_some() && chunk.storage_dimension().is_some() {
+        if has_storage && chunk.storage_dimension().is_some() {
             world.resource_mut::<ActorLoading>().push(chunk);
         } else {
             chunk_actors_mut(world, chunk, |actors| actors.finish_loading(Vec::new()));
         }
     }
-    let Some(storage) = storage else { return };
-    for _ in 0..ACTOR_LOADS_PER_TICK {
-        let Some(chunk) = world.resource_mut::<ActorLoading>().pop() else { break };
-        request_actors(world, &storage, chunk);
+}
+
+// Failed reads do not mean an empty list. Keep any staged records and retry with
+// capped backoff; an unavailable database must not hot-loop during ordinary ticks.
+fn queue_retries(world: &mut World) {
+    let now = Instant::now();
+    let mut loading = world.resource_mut::<ActorLoading>();
+    let ready: Vec<_> = loading.retry.iter().filter_map(|(chunk, (when, _))| (*when <= now && !loading.requested.contains(chunk)).then_some(*chunk)).collect();
+    for chunk in ready {
+        loading.push(chunk);
     }
-    spawn_stored_actors(world, &storage);
 }
 
 fn request_actors(world: &mut World, storage: &StorageHandle, chunk: ChunkAddress) {
     if let Some(dimension) = chunk.storage_dimension()
-        && awaits_actors(world, chunk)
+        && (awaits_actors(world, chunk) || world.resource::<ActorLoading>().waiting_saves.contains_key(&chunk))
     {
         world.resource_mut::<ActorLoading>().request(storage, dimension, chunk);
+    } else {
+        world.resource_mut::<ActorLoading>().retry.remove(&chunk);
     }
 }
 
 fn spawn_stored_actors(world: &mut World, storage: &StorageHandle) {
     let replies: Vec<EntitiesResult> = world.resource::<ActorLoading>().replies.try_iter().collect();
+    let mut known_keys: Option<HashSet<i64>> = None;
     for (dimension, x, z, loaded) in replies {
         let chunk = ChunkAddress {
             dimension: DimensionId(dimension.id()),
@@ -223,39 +280,72 @@ fn spawn_stored_actors(world: &mut World, storage: &StorageHandle) {
         };
         let mut loading = world.resource_mut::<ActorLoading>();
         loading.requested.remove(&chunk);
-        let waiting = loading.waiting_saves.remove(&chunk);
+
         let stored = match loaded {
             Ok(stored) => stored,
             Err(err) => {
-                let lost = waiting.map_or(0, |waiting| waiting.ids.len());
-                error!("failed to load the actors of chunk ({x}, {z}) in {}, {lost} new ones are not saved: {err}", dimension.name());
+                let delay = loading.retry.get(&chunk).map_or(Duration::from_millis(20), |(_, old)| (*old * 2).min(Duration::from_secs(2)));
+                loading.retry.insert(chunk, (Instant::now() + delay, delay));
+                error!("failed to load actors of chunk ({x}, {z}) in {}; retaining pending writes and retrying: {err}", dimension.name());
                 continue;
             }
         };
-        if let Some(WaitingSave { mut ids, mut batch }) = waiting {
+        loading.retry.remove(&chunk);
+        if let Some(WaitingSave { mut ids, mut batch }) = loading.waiting_saves.remove(&chunk) {
             ids.extend(stored.actors.iter().map(|(id, _)| *id));
+            let mut seen = HashSet::new();
+            ids.retain(|id| seen.insert(*id));
             batch.put_chunk(dimension, x, z, &ids);
             storage.write_actors(batch);
             if awaits_actors(world, chunk) {
                 world.resource_mut::<ActorLoading>().push(chunk);
             }
         } else if awaits_actors(world, chunk) {
-            spawn_actors(world, chunk, stored);
+            if stored.actors.is_empty() {
+                chunk_actors_mut(world, chunk, |actors| actors.finish_loading(Vec::new()));
+                continue;
+            }
+            let keys = known_keys.get_or_insert_with(|| {
+                levels::dimensions(world).into_iter().flat_map(|dim| dim.loaded_chunks())
+                    .flat_map(|(_, chunk)| chunk.actors().iter().filter_map(|actor| actor.stored_id)).collect()
+            });
+            spawn_actors(world, storage, chunk, stored, keys);
         }
     }
 }
 
-fn spawn_actors(world: &mut World, chunk: ChunkAddress, stored: StoredActors) {
+fn spawn_actors(world: &mut World, storage: &StorageHandle, chunk: ChunkAddress, stored: StoredActors, known_keys: &mut HashSet<i64>) {
     let (mut unknown, mut spawned) = (Vec::new(), Vec::new());
+    let mut seen = HashSet::new();
+    let mut repair = false;
+    let mut original_ids = Vec::new();
     for (id, nbt) in stored.actors {
+        if !seen.insert(id) || known_keys.contains(&id) {
+            repair = true;
+            continue;
+        }
+        original_ids.push(id);
         let entity = nbt.and_then(|nbt| {
-            let load = world.resource::<ActorRegistry>().get(&identifier(&nbt)?)?.load;
-            load(world, &nbt, chunk.dimension)
+            let kind = *world.resource::<ActorRegistry>().get(&identifier(&nbt)?)?;
+            let entity = (kind.load)(world, &nbt, chunk.dimension)?;
+            let imported = ImportedActor::new(id, nbt, (kind.save)(world, entity));
+            world.entity_mut(entity).insert(imported);
+            Some(entity)
         });
         match entity {
-            Some(entity) => spawned.push(ListedActor { entity, stored_id: Some(id) }),
+            Some(entity) => {
+                known_keys.insert(id);
+                spawned.push(ListedActor { entity, stored_id: Some(id) });
+            }
             None => unknown.push(id),
         }
+    }
+    // Repair only this index, never delete the shared actor record. Unknown
+    // unique IDs remain referenced even when this server cannot decode them.
+    if repair && let Some(dim) = chunk.storage_dimension() {
+        let mut batch = ActorBatch::default();
+        batch.put_chunk(dim, chunk.x, chunk.z, &original_ids);
+        storage.write_actors(batch);
     }
     world.resource_mut::<UnlistedActors>().0.retain(|entity| !spawned.iter().any(|actor| actor.entity == *entity));
     chunk_actors_mut(world, chunk, |actors| {
@@ -282,6 +372,12 @@ fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch,
     let mut ids = actors.unknown().to_vec();
     actors.retain_mut(|actor| {
         let previous = actor.stored_id;
+        if gone == Gone::Keep && !world.get_resource::<CrossedActors>().is_some_and(|crossed| crossed.0.contains(&actor.entity)) {
+            // This batch publishes membership moves, not an unrelated partial
+            // snapshot. In particular, never save one half of a merged stack.
+            ids.extend(previous);
+            return previous.is_some() || world.entities().contains(actor.entity);
+        }
         match write_actor(world, actor.entity, batch) {
             Some(Ok(id)) => actor.stored_id = Some(id),
             Some(Err(err)) => error!("failed to save actor {:?}: {err}", actor.entity),
@@ -302,10 +398,18 @@ fn write_actors(world: &World, actors: &mut ChunkActors, batch: &mut ActorBatch,
 
 fn write_actor(world: &World, entity: Entity, batch: &mut ActorBatch) -> Option<StorageResult<i64>> {
     let actor = world.get_entity(entity).ok().filter(|actor| !actor.contains::<Dead>() && !actor.contains::<Despawn>())?;
-    let id = actor.get::<ActorId>()?.unique_id;
-    let kind = world.resource::<ActorRegistry>().get(actor.get::<ActorIdentifier>()?.0)?;
-    let nbt = (kind.save)(world, entity)?;
-    Some(batch.put_actor(id, &nbt).map(|()| id))
+    let imported = actor.get::<ImportedActor>();
+    let mut encode = || {
+        let key = imported.map(|stored| stored.key).or_else(|| actor.get::<ActorId>().map(|id| id.unique_id)).ok_or(StorageError::Malformed("actor identity"))?;
+        let kind = actor.get::<ActorIdentifier>().and_then(|id| world.resource::<ActorRegistry>().get(id.0)).ok_or(StorageError::Malformed("actor kind"))?;
+        let mut nbt = (kind.save)(world, entity).ok_or(StorageError::Malformed("live actor data"))?;
+        if let Some(imported) = imported {
+            imported.complete(&mut nbt);
+        }
+        batch.put_actor(key, &nbt)?;
+        Ok(key)
+    };
+    Some(encode())
 }
 
 fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, selected: fn(&ChunkActors) -> bool, gone: Gone) {
@@ -323,7 +427,14 @@ fn save_loaded_chunks(world: &mut World, batch: &mut ActorBatch, selected: fn(&C
     for chunk in chunks {
         let Some(dimension) = chunk.storage_dimension() else { continue };
         let Some(mut actors) = chunk_actors_mut(world, chunk, std::mem::take) else { continue };
-        let ids = write_actors(world, &mut actors, batch, gone);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_actors(world, &mut actors, batch, gone)));
+        let ids = match result {
+            Ok(ids) => ids,
+            Err(payload) => {
+                chunk_actors_mut(world, chunk, |held| *held = actors);
+                std::panic::resume_unwind(payload);
+            }
+        };
         batch.put_chunk(dimension, chunk.x, chunk.z, &ids);
         chunk_actors_mut(world, chunk, |held| *held = actors);
     }
@@ -382,19 +493,25 @@ pub fn save_unloaded_actors(world: &mut World) {
     }
     save_loaded_chunks(world, &mut batch, |actors| actors.is_loaded() && actors.has_crossed(), Gone::Keep);
     storage.write_actors(batch);
+    if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() { crossed.0.clear(); }
 }
 
 pub fn finish_actor_loads(world: &mut World) {
     let Some(storage) = default_storage(world) else { return };
+    list_actors(world);
     save_unloaded_actors(world);
+    collect_available(world, true);
     let started = Instant::now();
     loop {
+        queue_retries(world);
         while let Some(chunk) = world.resource_mut::<ActorLoading>().pop() {
             let occupied = levels::dimension(world, chunk.dimension)
                 .and_then(|dimension| dimension.get_chunk(chunk.x, chunk.z))
                 .is_some_and(|chunk| !chunk.actors().is_empty());
-            if occupied {
+            if occupied || world.resource::<ActorLoading>().waiting_saves.contains_key(&chunk) {
                 request_actors(world, &storage, chunk);
+            } else {
+                world.resource_mut::<ActorLoading>().retry.remove(&chunk);
             }
         }
         spawn_stored_actors(world, &storage);
@@ -421,6 +538,7 @@ pub fn save_all_actors(world: &mut World) {
     let mut batch = ActorBatch::default();
     save_loaded_chunks(world, &mut batch, ChunkActors::needs_save, Gone::Delete);
     storage.write_actors(batch);
+    if let Some(mut crossed) = world.get_resource_mut::<CrossedActors>() { crossed.0.clear(); }
 }
 
 pub fn chunk_actor_systems() -> ScheduleConfigs<ScheduleSystem> {
@@ -793,4 +911,6 @@ mod tests {
         assert_eq!((live(&mut world), stored(&mut world, 1)), (1, vec![7]));
         finish(world, directory);
     }
+
+    include!("storage_integrity_tests.rs");
 }

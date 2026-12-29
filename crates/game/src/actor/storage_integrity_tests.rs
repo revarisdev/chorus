@@ -1,0 +1,305 @@
+// Regression fixtures ported from REVARIS’s 57c8792 comparison; exercise the
+// public save/load boundary against disposable worlds, never a running server.
+fn stored_tag(identifier: &str, unique_id: i64) -> nbtx::Value {
+    stored_tag_at(identifier, unique_id, FIRST)
+}
+
+fn stored_tag_at(identifier: &str, unique_id: i64, x: f32) -> nbtx::Value {
+    let mut tag = crate::actor::kind::base_tag("test:mob", &ActorId { unique_id, runtime_id: 0 }, &Transform::at(Vec3::new(x, 64.0, -3.25)), true, 0.0);
+    tag.insert("identifier".into(), nbtx::Value::String(identifier.into()));
+    tag.insert("CustomName".into(), nbtx::Value::String("Bessie".into()));
+    nbtx::Value::Compound(tag)
+}
+
+fn store(world: &World, x: i32, actors: &[(i64, nbtx::Value)]) {
+    let mut batch = ActorBatch::default();
+    for (id, nbt) in actors {
+        batch.put_actor(*id, nbt).unwrap();
+    }
+    batch.put_chunk(DimensionType::Overworld, x, -1, &actors.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    default_storage(world).unwrap().write_actors(batch);
+}
+
+fn tags(world: &mut World, x: i32) -> Vec<nbtx::Value> {
+    levels::default_storage_mut(world).unwrap().load_entities(DimensionType::Overworld, x, -1).unwrap()
+}
+
+
+#[test]
+fn cmp_0d94c360_an_actor_listed_by_two_chunks_is_loaded_once() {
+    let (mut world, directory) = world_with_level("0d94c");
+    for x in [1, 2] {
+        store(&world, x, &[(7, stored_tag("test:mob", 7))]);
+    }
+    load(&mut world, 2, -1);
+    finish_loading(&mut world);
+    assert_eq!(live(&mut world), 1, "copies of one mob");
+    save_all_actors(&mut world);
+    assert_eq!((stored(&mut world, 1), stored(&mut world, 2)), (vec![7], vec![]));
+    finish(world, directory);
+}
+
+#[test]
+fn cmp_3d275b43_an_actor_stored_under_another_id_is_not_stored_twice() {
+    let (mut world, directory) = world_with_level("3d27b");
+    store(&world, 1, &[(5, stored_tag("test:mob", 7))]);
+    finish_loading(&mut world);
+    assert_eq!(world.query::<&ActorId>().single(&world).unwrap().unique_id, 7);
+    save_all_actors(&mut world);
+    assert_eq!(tags(&mut world, 1).len(), 1);
+    let mob = world.query_filtered::<Entity, With<ActorId>>().single(&world).unwrap();
+    world.despawn(mob);
+    save_all_actors(&mut world);
+    assert!(tags(&mut world, 1).is_empty());
+    finish(world, directory);
+}
+
+#[test]
+fn cmp_new_a_blocking_save_right_after_a_chunk_arrived_keeps_a_new_mob() {
+    let (mut world, directory) = world_with_level("arrived");
+    store(&world, 1, &[(5, stored_tag("test:mob", 5))]);
+    mob_at(&mut world, 7, FIRST);
+    assert!(overworld(&mut world).has_available(), "the chunk is not queued yet");
+    finish_actor_loads(&mut world);
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [5, 7]);
+    finish(world, directory);
+}
+
+#[test]
+fn cmp_0f57a483_a_save_before_the_stored_actors_of_a_chunk_are_requested_keeps_them() {
+    let (mut world, directory) = world_with_level("0f57a");
+    store(&world, 1, &[(5, stored_tag("test:mob", 5))]);
+    mob_at(&mut world, 7, FIRST);
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [5]);
+    overworld(&mut world).take_available();
+    world.init_resource::<ActorLoading>();
+    world.resource_mut::<ActorLoading>().push(ChunkAddress { dimension: DimensionId(0), x: 1, z: -1 });
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [5]);
+    finish_actor_loads(&mut world);
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [5, 7]);
+    finish(world, directory);
+}
+
+#[test]
+fn cmp_81d1c077_an_actor_keeps_the_tags_its_kind_does_not_save() {
+    let (mut world, directory) = world_with_level("81d1");
+    store(&world, 1, &[(7, stored_tag("test:mob", 7))]);
+    assert!(tags(&mut world, 1)[0].as_compound().unwrap().contains_key("CustomName".as_bytes()), "stored before");
+    finish_loading(&mut world);
+    let mob = world.query_filtered::<Entity, With<ActorId>>().single(&world).unwrap();
+    world.get_mut::<Transform>(mob).unwrap().position.x = 21.5;
+    unload(&mut world, 1);
+    let saved = tags(&mut world, 1);
+    let saved = saved[0].as_compound().unwrap();
+    assert_eq!(saved.get("Pos".as_bytes()), Some(&nbtx::Value::List(nbtx::ValueList::Float(vec![21.5, 64.0, -3.25]))));
+    assert_eq!(saved.get("CustomName".as_bytes()), Some(&nbtx::Value::String("Bessie".into())));
+    finish(world, directory);
+}
+
+fn panicking_save(name: &str, broken: &'static std::sync::atomic::AtomicBool, save: SaveActor) -> (World, PathBuf) {
+    let (mut world, directory) = world_with_level(name);
+    world.resource_mut::<ActorRegistry>().register(MOB.storage(save, crate::actor::kind::load_actor));
+    store(&world, 1, &[(5, stored_tag("test:cow", 5))]);
+    finish_loading(&mut world);
+    mob_at(&mut world, 7, FIRST);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_all_actors(&mut world)));
+    assert!(outcome.is_err() && !broken.load(std::sync::atomic::Ordering::SeqCst));
+    save_all_actors(&mut world);
+    (world, directory)
+}
+
+#[test]
+fn cmp_e4440b22_a_save_after_a_panic_while_saving_also_writes_the_live_actor() {
+    static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let save: SaveActor = |world, entity| {
+        assert!(!BROKEN.swap(false, std::sync::atomic::Ordering::SeqCst), "broken actor");
+        crate::actor::kind::save_actor(world, entity)
+    };
+    let (mut world, directory) = panicking_save("e444b", &BROKEN, save);
+    assert_eq!(stored(&mut world, 1), [5, 7]);
+    finish(world, directory);
+}
+
+#[test]
+fn cmp_3d275b43_actors_of_unknown_kinds_stay_stored_as_they_are() {
+    let (mut world, directory) = world_with_level("3d27a");
+    let cow = stored_tag("test:cow", 5);
+    store(&world, 1, &[(5, cow.clone()), (7, stored_tag("test:mob", 7))]);
+    finish_loading(&mut world);
+    let mob = world.query_filtered::<Entity, With<ActorId>>().single(&world).unwrap();
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [5, 7]);
+    world.despawn(mob);
+    save_all_actors(&mut world);
+    assert_eq!(tags(&mut world, 1), std::slice::from_ref(&cow));
+    unload(&mut world, 1);
+    save_all_actors(&mut world);
+    assert_eq!(tags(&mut world, 1), [cow]);
+    finish(world, directory);
+}
+
+#[test]
+fn redteam_2_a_mob_of_the_last_tick_in_a_chunk_whose_actors_are_still_queued_is_saved_at_the_stop() {
+    let (mut world, directory) = world_with_level("stop_queue");
+    finish_loading(&mut world);
+    for x in 2..2 + 2 * ACTOR_LOADS_PER_TICK as i32 {
+        load(&mut world, x, -1);
+    }
+    run_systems(&mut world);
+    let last = 1 + 2 * ACTOR_LOADS_PER_TICK as i32;
+    assert!(world.resource::<ActorLoading>().queued.contains(&ChunkAddress { dimension: DimensionId(0), x: last, z: -1 }));
+    mob_at(&mut world, 7, last as f32 * 16.0 + 4.5);
+    finish_actor_loads(&mut world);
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, last), [7]);
+    finish(world, directory);
+}
+
+#[test]
+fn redteam_3a_a_mob_on_two_lists_of_an_old_world_is_loaded_once() {
+    let (mut world, directory) = world_with_level("old_two_lists");
+    finish_loading(&mut world);
+    mob_at(&mut world, 7, SECOND - 16.0);
+    save_all_actors(&mut world);
+    unload(&mut world, 1);
+    let mut batch = ActorBatch::default();
+    batch.put_chunk(DimensionType::Overworld, 2, -1, &[7]);
+    default_storage(&world).unwrap().write_actors(batch);
+    assert_eq!((stored(&mut world, 1), stored(&mut world, 2)), (vec![7], vec![7]));
+    load_with_actors(&mut world, 1);
+    load_with_actors(&mut world, 2);
+    let live = live(&mut world);
+    for _ in 0..3 {
+        run_systems(&mut world);
+    }
+    save_all_actors(&mut world);
+    assert_eq!((live, stored(&mut world, 1).len() + stored(&mut world, 2).len()), (1, 1), "(entities, times stored after a save)");
+    finish(world, directory);
+}
+
+#[test]
+fn redteam_3b_a_mob_twice_on_one_list_of_an_old_world_is_loaded_once() {
+    let (mut world, directory) = world_with_level("old_one_list");
+    finish_loading(&mut world);
+    mob_at(&mut world, 7, FIRST);
+    save_all_actors(&mut world);
+    unload(&mut world, 1);
+    let mut batch = ActorBatch::default();
+    batch.put_chunk(DimensionType::Overworld, 1, -1, &[7, 7]);
+    default_storage(&world).unwrap().write_actors(batch);
+    load_with_actors(&mut world, 1);
+    save_all_actors(&mut world);
+    assert_eq!((live(&mut world), stored(&mut world, 1)), (1, vec![7]));
+    finish(world, directory);
+}
+
+#[test]
+fn redteam_5_new_mobs_are_saved_after_one_failed_read_of_their_chunks_list() {
+    let (mut world, directory) = world_with_level("failed_read");
+    finish_loading(&mut world);
+    mob_at(&mut world, 7, FIRST);
+    save_all_actors(&mut world);
+    unload(&mut world, 1);
+    load(&mut world, 1, -1);
+    let failed = chorus_level::storage::StorageError::Database("one failed read".into());
+    let chunk = ChunkAddress { dimension: DimensionId(0), x: 1, z: -1 };
+    list_actors(&mut world);
+    overworld(&mut world).take_available();
+    world.resource_mut::<ActorLoading>().requested.insert(chunk);
+    world.resource::<ActorLoading>().sink.send((DimensionType::Overworld, 1, -1, Err(failed))).unwrap();
+    run_systems(&mut world);
+    mob_at(&mut world, 8, FIRST);
+    for _ in 0..3 {
+        finish_loading(&mut world);
+        save_all_actors(&mut world);
+    }
+    finish_actor_loads(&mut world);
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [7, 8]);
+    finish(world, directory);
+}
+
+#[test]
+fn redteam_6_merged_items_are_not_doubled_by_a_crash() {
+    use crate::actor::item::ITEM_KIND;
+    use crate::item::item_entity::ItemEntity;
+    use crate::item::item_stack::ItemStack;
+    use crate::registry::item_registry::ItemRegistry;
+    let (mut world, directory) = world_with_level("merge_crash");
+    world.resource_mut::<ActorRegistry>().register(ITEM_KIND);
+    load_with_actors(&mut world, 2);
+    load_with_actors(&mut world, 3);
+    world.run_system_once(ItemRegistry::init).unwrap();
+    let diamond = world.resource::<ItemRegistry>().get("minecraft:diamond").unwrap();
+    let stack = |count: u16| ItemStack {
+        id: diamond,
+        count,
+        meta: 0,
+        block_runtime_id: 0,
+        data: None,
+    };
+    let item = |world: &mut World, id: i64, count: u16| {
+        let context = SpawnContext {
+            actor: ActorId { unique_id: id, runtime_id: id as u64 },
+            position: Vec3::new(FIRST, 64.0, -3.25),
+            rotation: Vec2::ZERO,
+            velocity: Vec3::ZERO,
+            dimension: DimensionId(0),
+        };
+        let entity = ITEM_KIND.spawn_in_world(world, context);
+        world.entity_mut(entity).insert(ItemEntity::restore(stack(count), 0, 0));
+        entity
+    };
+    let (kept, merged) = (item(&mut world, 7, 32), item(&mut world, 8, 32));
+    let walker = mob_at(&mut world, 9, FIRST);
+    run_systems(&mut world);
+    save_all_actors(&mut world);
+
+    world.entity_mut(kept).insert(ItemEntity::restore(stack(64), 0, 0));
+    world.despawn(merged);
+    walk(&mut world, walker, SECOND);
+    unload(&mut world, 3);
+
+    let on_disk = levels::default_storage_mut(&mut world).unwrap().load_entities(DimensionType::Overworld, 1, -1).unwrap();
+    let count: i32 = on_disk
+        .iter()
+        .filter_map(|nbt| nbt.as_compound()?.get("Item".as_bytes())?.as_compound()?.get("Count".as_bytes()).cloned())
+        .map(|count| match count {
+            nbtx::Value::Byte(count) => i32::from(count),
+            other => panic!("no count: {other:?}"),
+        })
+        .sum();
+    assert_eq!(count, 64, "diamonds on disk if the server is killed now");
+    finish(world, directory);
+}
+
+#[test]
+fn imported_fields_keep_nested_values_without_overwriting_authoritative_or_transient_data() {
+    let mut tag = nbtx::Compound::new();
+    tag.insert("Fire".into(), nbtx::Value::Short(80));
+    tag.insert("Pos".into(), nbtx::Value::Long(1));
+    let mut plugin = nbtx::Compound::new();
+    plugin.insert("visits".into(), nbtx::Value::Long(17));
+    tag.insert("plugin:state".into(), nbtx::Value::Compound(plugin.clone()));
+    let mut output = nbtx::Compound::new();
+    output.insert("Pos".into(), nbtx::Value::Long(2));
+    let mut output = nbtx::Value::Compound(output);
+    let imported = ImportedActor::new(5, nbtx::Value::Compound(tag), Some(output.clone()));
+    imported.complete(&mut output);
+    let result = output.as_compound().unwrap();
+    assert_eq!(result.get("plugin:state".as_bytes()), Some(&nbtx::Value::Compound(plugin)));
+    assert_eq!(result.get("Pos".as_bytes()), Some(&nbtx::Value::Long(2)));
+    assert!(!result.contains_key("Fire".as_bytes()));
+}
+
+#[test]
+fn saving_without_a_default_level_does_not_mask_a_startup_failure() {
+    let mut world = World::new();
+    finish_actor_loads(&mut world);
+    save_all_actors(&mut world);
+    assert_eq!(crate::save::save_world(&mut world, crate::save::SaveMode::Blocking), None);
+}
