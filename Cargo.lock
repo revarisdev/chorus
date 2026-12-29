@@ -1164,7 +1164,7 @@ dependencies = [
 [[package]]
 name = "bevy-nethernet"
 version = "0.1.1"
-source = "git+https://github.com/revarisdev/nethernet?branch=perbaikan#b21531b03bf72425b6301195ede8f16d5c9c96c0"
+source = "git+https://github.com/revarisdev/nethernet?rev=b21531b03bf72425b6301195ede8f16d5c9c96c0#b21531b03bf72425b6301195ede8f16d5c9c96c0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -3546,7 +3546,7 @@ dependencies = [
 [[package]]
 name = "nethernet"
 version = "0.1.1"
-source = "git+https://github.com/revarisdev/nethernet?branch=perbaikan#b21531b03bf72425b6301195ede8f16d5c9c96c0"
+source = "git+https://github.com/revarisdev/nethernet?rev=b21531b03bf72425b6301195ede8f16d5c9c96c0#b21531b03bf72425b6301195ede8f16d5c9c96c0"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",

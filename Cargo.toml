@@ -107,8 +107,8 @@ libc = "0.2.191"
 
 # Fixes for lost joins, dropped players and lost disconnect reasons that no release has yet.
 [patch.crates-io]
-nethernet = { git = "https://github.com/revarisdev/nethernet", branch = "perbaikan" }
-bevy-nethernet = { git = "https://github.com/revarisdev/nethernet", branch = "perbaikan" }
+nethernet = { git = "https://github.com/revarisdev/nethernet", rev = "b21531b03bf72425b6301195ede8f16d5c9c96c0" }
+bevy-nethernet = { git = "https://github.com/revarisdev/nethernet", rev = "b21531b03bf72425b6301195ede8f16d5c9c96c0" }
 
 [package]
 name = "chorus"
