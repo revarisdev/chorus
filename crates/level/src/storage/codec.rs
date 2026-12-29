@@ -35,6 +35,8 @@ const TAG_FINALIZED_STATE: u8 = 0x36;
 /// Held the chunk version before 1.16.100.
 const TAG_OLD_VERSION: u8 = 0x76;
 
+const UNREADABLE_CHUNK_PREFIX: &[u8] = b"unreadable_chunk_";
+
 pub(super) fn chunk_keys(dimension: i32, x: i32, z: i32, definition: DimensionDefinition) -> Vec<Vec<u8>> {
     let min = definition.min_sub_chunk_y();
     let mut keys = vec![
@@ -55,6 +57,10 @@ pub(super) fn chunk_position(dimension: i32, key: &[u8]) -> Option<(i32, i32)> {
     let tag_index = if dimension == 0 { 8 } else { 12 };
     let matches = key.len() == tag_index + 1 && matches!(key[tag_index], TAG_VERSION | TAG_OLD_VERSION) && (dimension == 0 || key[8..12] == dimension.to_le_bytes());
     matches.then(|| (i32::from_le_bytes([key[0], key[1], key[2], key[3]]), i32::from_le_bytes([key[4], key[5], key[6], key[7]])))
+}
+
+pub(super) fn is_chunk_key(key: &[u8]) -> bool {
+    matches!(key.len(), 9 | 13) && key.last() == Some(&TAG_VERSION)
 }
 
 pub(super) enum Unresolved {
@@ -470,16 +476,12 @@ fn decode_pending_ticks(data: &[u8], queue: TickQueue, resolve: impl Fn(&nbtx::C
         .collect()
 }
 
-pub(super) fn decode_entities(values: Vec<Option<Vec<u8>>>) -> StorageResult<Vec<nbtx::Value>> {
-    let mut entities = Vec::with_capacity(values.len());
-    for data in values.into_iter().flatten() {
-        entities.push(nbtx::from_le_bytes(&mut data.as_slice())?);
-    }
-    Ok(entities)
-}
-
-pub(super) fn decode_stored_actors(ids: &[i64], values: Vec<Option<Vec<u8>>>) -> Vec<(i64, Option<nbtx::Value>)> {
-    ids.iter().zip(values).filter_map(|(&id, data)| Some((id, nbtx::from_le_bytes(&mut data?.as_slice()).ok()))).collect()
+/// Missing records are absent. Unreadable records must keep their ID so the game
+/// retains both the raw bytes and their chunk reference when saving healthy actors.
+pub(super) fn decode_stored_actor(id: i64, data: Option<Vec<u8>>) -> Option<(i64, Option<nbtx::Value>)> {
+    let data = data?;
+    let nbt = nbtx::from_le_bytes(&mut data.as_slice()).map_err(|err| warn!("actor {id} is unreadable; preserving its stored record: {err}")).ok();
+    Some((id, nbt))
 }
 
 pub(super) fn digp_key(dimension: i32, x: i32, z: i32) -> Vec<u8> {
@@ -504,6 +506,11 @@ pub(super) fn player_key(uuid: &str) -> Vec<u8> {
 
 pub(super) fn corrupt_player_key(uuid: &str) -> Vec<u8> {
     format!("player_server_{uuid}.corrupt").into_bytes()
+}
+
+/// Where a record of a chunk that could not be read is kept before the chunk is saved anew.
+pub(super) fn unreadable_chunk_key(key: &[u8]) -> Vec<u8> {
+    [UNREADABLE_CHUNK_PREFIX, key].concat()
 }
 
 fn key(dimension: i32, x: i32, z: i32, tag: u8, index: Option<i8>) -> Vec<u8> {
@@ -782,6 +789,52 @@ mod tests {
         let tag = nbtx::Compound::from_iter([("name".into(), nbtx::Value::String("minecraft:wool".into())), ("val".into(), nbtx::Value::Short(14))]);
         nbtx::to_le_bytes_in(&mut block, &nbtx::Value::Compound(tag)).unwrap();
         assert!(storage.codec.read_block(&mut block.as_slice(), &mut HashMap::new()).is_err(), "the colour would be lost");
+    }
+
+    #[test]
+    fn a_chunk_that_does_not_decode_is_kept_before_it_is_saved_over() {
+        let (_world, mut storage, original) = stored_chunk("undecodable");
+        let (healthy, broken) = (key(0, 7, 8, TAG_SUB_CHUNK, Some(3)), key(0, 7, 8, TAG_SUB_CHUNK, Some(5)));
+        let mut half = storage.get(&broken).unwrap().unwrap();
+        half.truncate(half.len() / 2);
+        storage.put(broken.clone(), half.clone());
+        let block = storage.get(&healthy).unwrap().unwrap();
+
+        let (reply, replies) = crossbeam_channel::unbounded();
+        storage.request_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 7, 8, reply);
+        while replies.is_empty() {
+            storage.drive_requests(Instant::now() + Duration::from_millis(5));
+        }
+        assert!(replies.try_recv().unwrap().2.is_err());
+        storage
+            .save_chunk(DimensionType::Overworld, &Chunk::new(7, 8, -4, 24, original.get_block(0, -64, 0, 1).unwrap(), 1), 0)
+            .unwrap();
+        assert_eq!(storage.get(&healthy).unwrap(), None, "it was saved over");
+        assert_eq!(storage.get(&unreadable_chunk_key(&healthy)).unwrap(), Some(block));
+        assert_eq!(storage.get(&unreadable_chunk_key(&broken)).unwrap(), Some(half));
+        assert_eq!(storage.chunk_positions(DimensionType::Overworld).unwrap(), [(7, 8)]);
+    }
+
+    #[test]
+    fn the_readable_records_of_a_chunk_in_a_damaged_table_are_kept() {
+        let (world, mut storage, _) = stored_chunk("damaged-table");
+        storage.close().unwrap();
+        drop(storage);
+        damage_table(&world);
+
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let (reply, replies) = crossbeam_channel::unbounded();
+        storage.request_chunk(DimensionType::Overworld, DimensionType::Overworld.definition(), 7, 8, reply);
+        while replies.is_empty() {
+            storage.drive_requests(Instant::now() + Duration::from_millis(5));
+        }
+        assert!(matches!(replies.try_recv().unwrap().2, Err(StorageError::Corrupted(_))));
+        let keys = chunk_keys(0, 7, 8, DimensionType::Overworld.definition());
+        let readable: Vec<_> = keys.into_iter().filter_map(|key| Some((storage.get(&key).ok()??, key))).collect();
+        assert!(!readable.is_empty());
+        for (value, key) in readable {
+            assert_eq!(storage.get(&unreadable_chunk_key(&key)).unwrap(), Some(value));
+        }
     }
 
     #[test]

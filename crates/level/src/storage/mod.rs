@@ -4,11 +4,11 @@ use crate::dimension_type::DimensionType;
 use crate::player_data::PlayerData;
 use crate::tick::PendingTick;
 use bevy_leveldb::compressor::{RawDeflateCompressor, ZlibCompressor};
-use bevy_leveldb::{Drive, LevelDb, MemFiles, Options, Property, WriteBatch};
+use bevy_leveldb::{Drive, ErrorKind, Files, LevelDb, MemFiles, Options, Property, WriteBatch};
 use bevy_tasks::AsyncComputeTaskPool;
 use chorus_block::block_registry::BlockRegistry;
 use crossbeam_channel::{Sender, unbounded};
-use driver::{Driver, Request};
+use driver::{Driver, Reopen, Request};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
@@ -25,12 +25,14 @@ mod level_data;
 mod test_support;
 
 pub use codec::ChunkCodec;
-use codec::{actor_key, chunk_keys, corrupt_player_key, digp_key, player_key};
+use codec::{actor_key, corrupt_player_key, digp_key, player_key};
 pub use level_data::{LevelData, UNSET_SPAWN_Y, WorldGenerator};
 
 #[derive(Debug)]
 pub enum StorageError {
     Database(String),
+    /// What is stored is damaged, so reading it again won't help.
+    Corrupted(String),
     Io(std::io::Error),
     Nbt(nbtx::Error),
     Malformed(&'static str),
@@ -39,7 +41,7 @@ pub enum StorageError {
 impl Display for StorageError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database(message) => write!(f, "database error: {message}"),
+            Self::Database(message) | Self::Corrupted(message) => write!(f, "database error: {message}"),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Nbt(error) => write!(f, "nbt error: {error}"),
             Self::Malformed(what) => write!(f, "malformed {what}"),
@@ -63,6 +65,13 @@ impl From<nbtx::Error> for StorageError {
 
 fn database_error(error: impl Display) -> StorageError {
     StorageError::Database(error.to_string())
+}
+
+fn read_error(error: bevy_leveldb::Error) -> StorageError {
+    match error.kind() {
+        ErrorKind::Corruption => StorageError::Corrupted(error.to_string()),
+        _ => database_error(error),
+    }
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
@@ -131,6 +140,22 @@ pub enum HoldState {
     Saving,
     Ready,
     Failed,
+}
+
+/// Why the database refuses writes, and how much is kept in memory until it accepts them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteFailure {
+    pub error: String,
+    pub chunks: usize,
+    pub records: usize,
+    pub bytes: usize,
+}
+
+impl Display for WriteFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mebibytes = self.bytes as f64 / (1024.0 * 1024.0);
+        write!(f, "{}; {} chunks ({} records, {mebibytes:.1} MiB) are only in memory", self.error, self.chunks, self.records)
+    }
 }
 
 fn parallel_parts() -> usize {
@@ -297,21 +322,25 @@ impl LevelStorage {
                 "the CURRENT file is missing and a new database would delete the existing tables, restore it from a backup".to_owned(),
             ));
         }
-        let options = options(compression_level).create_if_missing(true);
-        let db = LevelDb::open(&db_path, options).map_err(database_error)?;
-        Self::with_database(db, path, false, registry)
+        let db = LevelDb::open(&db_path, options(compression_level).create_if_missing(true)).map_err(database_error)?;
+        let reopen = Box::new(move || LevelDb::open(&db_path, options(compression_level)).map_err(database_error));
+        Self::with_database(db, path, false, reopen, registry)
     }
 
     /// Opens a copy of the given database files, named as in a world's `db` folder. Nothing is read from or written to disk, and there is no level data.
     pub fn open_in_memory<N: AsRef<Path>>(name: impl Into<PathBuf>, files: impl IntoIterator<Item = (N, Vec<u8>)>, registry: &BlockRegistry, compression_level: u8) -> StorageResult<Self> {
         let files = MemFiles::from_named(files).map_err(database_error)?;
         let name = name.into();
-        let options = options(compression_level).label(name.display().to_string());
-        let db = LevelDb::open_with(files, options).map_err(database_error)?;
-        Self::with_database(db, name, true, registry)
+        Self::open_files(name, files, registry, compression_level)
     }
 
-    fn with_database(mut db: LevelDb, path: PathBuf, in_memory: bool, registry: &BlockRegistry) -> StorageResult<Self> {
+    fn open_files(name: PathBuf, files: impl Files + Clone, registry: &BlockRegistry, compression_level: u8) -> StorageResult<Self> {
+        let label = name.display().to_string();
+        let reopen = Box::new(move || LevelDb::open_with(files.clone(), options(compression_level).label(label.clone())).map_err(database_error));
+        Self::with_database(reopen()?, name, true, reopen, registry)
+    }
+
+    fn with_database(mut db: LevelDb, path: PathBuf, in_memory: bool, reopen: Reopen, registry: &BlockRegistry) -> StorageResult<Self> {
         db.set_queue_writes(true);
         let opened = db.property(Property::NumFilesAtLevel(0));
         db.wait(opened).map_err(database_error)?;
@@ -320,7 +349,7 @@ impl LevelStorage {
         let (sender, requests) = unbounded();
         let codec = Arc::new(ChunkCodec::new(registry, sink));
         let queued_writes = Arc::new(AtomicUsize::new(0));
-        let driver = Driver::new(db, (!in_memory).then(|| path.clone()), codec.clone(), queued_writes.clone(), requests, reports);
+        let driver = Driver::new(db, path.clone(), in_memory, reopen, codec.clone(), queued_writes.clone(), requests, reports);
         let handle = Arc::new(StorageHandle {
             path,
             in_memory,
@@ -340,8 +369,7 @@ impl LevelStorage {
     }
 
     pub fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
-        let values = self.driver.get_many(chunk_keys(dimension.id(), x, z, definition))?;
-        self.codec.decode_chunk(definition, x, z, &values)
+        self.driver.load_chunk(dimension, definition, x, z)
     }
 
     pub fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
@@ -367,6 +395,10 @@ impl LevelStorage {
 
     pub fn pending_writes(&self) -> usize {
         self.queued_writes.load(Ordering::Relaxed) + self.driver.pending_writes()
+    }
+
+    pub fn write_failure(&self) -> Option<WriteFailure> {
+        self.driver.write_failure()
     }
 
     pub fn has_work(&self) -> bool {
@@ -482,6 +514,103 @@ mod tests {
         let blocking = storage.load_entities(DimensionType::Overworld, 1, -1).unwrap();
         assert_eq!(loaded.into_iter().filter_map(|(_, nbt)| nbt).collect::<Vec<_>>(), blocking);
         assert!(empty.unwrap().actors.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_actor_does_not_hide_the_others() {
+        let world = TempWorld::new("unreadable-actor");
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let actor = nbtx::Value::Compound(nbtx::Compound::new());
+        let mut batch = ActorBatch::default();
+        storage.put(actor_key(&7i64.to_le_bytes()), b"broken".to_vec());
+        batch.put_actor(9, &actor).unwrap();
+        batch.put_chunk(DimensionType::Overworld, 1, -1, &[7, 9]);
+        storage.write_actors(batch);
+        let (reply, replies) = unbounded();
+        storage.request_entities(DimensionType::Overworld, 1, -1, reply);
+        settle(&mut storage);
+
+        let loaded = replies.try_recv().unwrap().3.unwrap();
+        assert_eq!(loaded.actors, [(7, None), (9, Some(actor.clone()))]);
+        let mut save = ActorBatch::default();
+        save.put_actor(9, &actor).unwrap();
+        save.put_chunk(DimensionType::Overworld, 1, -1, &[7, 9]);
+        storage.write_actors(save);
+        storage.flush_blocking().unwrap();
+        assert_eq!(storage.get(&actor_key(&7i64.to_le_bytes())).unwrap(), Some(b"broken".to_vec()));
+        assert_eq!(storage.get(&digp_key(0, 1, -1)).unwrap(), Some([7i64.to_le_bytes(), 9i64.to_le_bytes()].concat()));
+    }
+
+    #[test]
+    fn six_healthy_actors_can_be_saved_without_replacing_two_unreadable_records() {
+        let world = TempWorld::new("actor-salvage-reopen");
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let dim = DimensionType::Overworld;
+        let ids: Vec<i64> = (0..8).collect();
+        let bad = [2i64, 6];
+        let nbt = |v| nbtx::Value::Compound(nbtx::Compound::from_iter([("value".into(), nbtx::Value::Int(v))]));
+        let mut batch = ActorBatch::default();
+        for &id in &ids {
+            if bad.contains(&id) {
+                storage.put(actor_key(&id.to_le_bytes()), vec![0xff, id as u8]);
+            } else {
+                batch.put_actor(id, &nbt(id as i32)).unwrap();
+            }
+        }
+        batch.put_chunk(dim, 1, -1, &ids);
+        storage.write_actors(batch);
+        let (reply, replies) = unbounded();
+        storage.request_entities(dim, 1, -1, reply);
+        settle(&mut storage);
+        let loaded = replies.try_recv().unwrap().3.unwrap();
+        assert_eq!(loaded.actors.iter().filter(|(_, nbt)| nbt.is_some()).count(), 6);
+        let mut updated = ActorBatch::default();
+        for &(id, ref value) in &loaded.actors {
+            assert_eq!(value.is_none(), bad.contains(&id));
+            if value.is_some() {
+                updated.put_actor(id, &nbt(19)).unwrap();
+            }
+        }
+        updated.put_chunk(dim, 1, -1, &loaded.actors.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        storage.write_actors(updated);
+        storage.close().unwrap();
+        drop(storage);
+        let mut reopened = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        for id in bad {
+            assert_eq!(reopened.get(&actor_key(&id.to_le_bytes())).unwrap(), Some(vec![0xff, id as u8]));
+        }
+        assert_eq!(reopened.get(&digp_key(dim.id(), 1, -1)).unwrap(), Some(ids.into_iter().flat_map(i64::to_le_bytes).collect()));
+        assert_eq!(reopened.load_entities(dim, 1, -1).unwrap(), vec![nbt(19); 6]);
+    }
+
+    #[test]
+    fn actors_in_a_damaged_table_do_not_hide_the_readable_ones() {
+        let world = TempWorld::new("damaged-actors");
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let mut random = Lcg::new(3);
+        let mut batch = ActorBatch::default();
+        for id in 0..8 {
+            let noise = (0..20_000).map(|_| random.below(16) as u8).collect();
+            batch
+                .put_actor(id, &nbtx::Value::Compound(nbtx::Compound::from_iter([("noise".into(), nbtx::Value::ByteArray(noise))])))
+                .unwrap();
+        }
+        batch.put_chunk(DimensionType::Overworld, 1, -1, &(0..8).collect::<Vec<_>>());
+        storage.write_actors(batch);
+        storage.close().unwrap();
+        drop(storage);
+        damage_table(&world);
+
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let (reply, replies) = unbounded();
+        storage.request_entities(DimensionType::Overworld, 1, -1, reply);
+        settle(&mut storage);
+
+        let loaded = replies.try_recv().unwrap().3.unwrap();
+        let readable = loaded.actors.iter().filter(|(_, nbt)| nbt.is_some()).count();
+        assert!(readable > 0 && readable < 8, "the damaged table affects some but not all actors");
+        assert_eq!(loaded.actors.iter().map(|(id, _)| *id).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        assert_eq!(storage.load_entities(DimensionType::Overworld, 1, -1).unwrap().len(), readable);
     }
 
     #[test]
@@ -648,6 +777,203 @@ mod tests {
         let mut chunk = Chunk::new(x, 0, -4, 24, registry.air().raw(), 1);
         chunk.set_block(1, 10, 1, 0, registry.get_block_id("minecraft:stone").unwrap().raw());
         chunk
+    }
+
+    fn stone_at(storage: &mut LevelStorage, x: i32) -> bool {
+        let overworld = DimensionType::Overworld;
+        storage.load_chunk(overworld, overworld.definition(), x, 0).unwrap().is_some()
+    }
+
+    fn drive_until(storage: &mut LevelStorage, done: impl Fn(&LevelStorage) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(storage) {
+            assert!(Instant::now() < deadline, "still waiting");
+            settle_briefly(storage);
+        }
+    }
+
+    fn on_full_disk(disk: &FullDisk) -> LevelStorage {
+        LevelStorage::open_files("full-disk".into(), disk.clone(), &registry(), 4).unwrap()
+    }
+
+    #[test]
+    fn writes_that_failed_are_kept_and_written_once_the_disk_has_space_again() {
+        let registry = registry();
+        let overworld = DimensionType::Overworld;
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 0), 0).unwrap();
+        storage.flush_blocking().unwrap();
+        assert!(storage.write_failure().is_none());
+
+        disk.set_full(true);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 1), 0).unwrap();
+        let (reply, replies) = unbounded();
+        storage.request_chunk(overworld, overworld.definition(), 1, 0, reply);
+        drive_until(&mut storage, |_| !replies.is_empty());
+        assert!(replies.try_recv().unwrap().2.unwrap().is_some(), "a read after the failed write sees it");
+        storage.save_chunk(overworld, &stone_chunk(&registry, 2), 0).unwrap();
+        drive_until(&mut storage, |storage| storage.write_failure().is_some_and(|failure| failure.chunks == 2));
+        assert!(storage.flush_blocking().is_err(), "the failure is not forgotten");
+        assert!(!storage.is_abandoned());
+
+        disk.set_full(false);
+        storage.flush_blocking().unwrap();
+        assert!(storage.write_failure().is_none());
+        assert_eq!(storage.pending_writes(), 0);
+        assert!((0..3).all(|x| stone_at(&mut storage, x)));
+        storage.close().unwrap();
+        drop(storage);
+        let mut reopened = on_full_disk(&disk);
+        assert!((0..3).all(|x| stone_at(&mut reopened, x)));
+    }
+
+    #[test]
+    fn a_read_from_before_a_failed_write_sees_it_after_the_database_was_opened_again() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        storage.put(player_key("someone"), b"old".to_vec());
+        storage.flush_blocking().unwrap();
+        disk.set_full(true);
+        storage.put(player_key("someone"), b"new".to_vec());
+        let (reply, replies) = unbounded();
+        storage.request_player("someone", reply);
+        assert!(storage.flush_blocking().is_err());
+
+        disk.set_full(false);
+        storage.flush_blocking().unwrap();
+        settle(&mut storage);
+        assert_eq!(replies.try_recv().unwrap().unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn actor_batches_recover_in_order_with_their_index_and_deletions() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        let dim = DimensionType::Overworld;
+        let nbt = |id| nbtx::Value::Compound(nbtx::Compound::from_iter([("id".into(), nbtx::Value::Int(id))]));
+        let mut initial = ActorBatch::default();
+        initial.put_actor(1, &nbt(1)).unwrap();
+        initial.put_chunk(dim, 0, 0, &[1]);
+        storage.write_actors(initial);
+        storage.flush_blocking().unwrap();
+        disk.set_full(true);
+        let mut first = ActorBatch::default();
+        first.put_actor(1, &nbt(11)).unwrap();
+        first.put_actor(2, &nbt(2)).unwrap();
+        first.put_chunk(dim, 0, 0, &[1, 2]);
+        storage.write_actors(first);
+        drive_until(&mut storage, |s| s.write_failure().is_some());
+        let mut update = ActorBatch::default();
+        update.delete_actor(1);
+        update.put_actor(2, &nbt(22)).unwrap();
+        update.put_chunk(dim, 0, 0, &[]);
+        update.put_chunk(dim, 2, 2, &[2]);
+        storage.write_actors(update);
+        let (reply, replies) = unbounded();
+        storage.request_entities(dim, 2, 2, reply);
+        drive_until(&mut storage, |_| !replies.is_empty());
+        assert_eq!(replies.try_recv().unwrap().3.unwrap().actors, [(2, Some(nbt(22)))]);
+        assert!(storage.flush_blocking().is_err(), "an in-memory actor is not a durable save");
+        disk.set_full(false);
+        storage.close().unwrap();
+        drop(storage);
+        let mut reopened = on_full_disk(&disk);
+        assert_eq!(reopened.get(&actor_key(&1i64.to_le_bytes())).unwrap(), None);
+        assert!(reopened.load_entities(dim, 0, 0).unwrap().is_empty());
+        assert_eq!(reopened.load_entities(dim, 2, 2).unwrap(), [nbt(22)]);
+    }
+
+    #[test]
+    fn permanent_failure_is_reported_by_close_and_never_recorded_as_durable() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        disk.set_full(true);
+        storage.put(player_key("unwritten"), b"pending".to_vec());
+        assert!(storage.flush_blocking().is_err());
+        assert!(storage.write_failure().is_some_and(|failure| failure.records == 1));
+        assert!(storage.close().is_err(), "a permanent disk failure must not report a clean shutdown");
+        drop(storage);
+        disk.set_full(false);
+        assert_eq!(on_full_disk(&disk).get(&player_key("unwritten")).unwrap(), None);
+    }
+
+    #[test]
+    fn partial_actor_index_is_not_reinterpreted_as_a_complete_list() {
+        let world = TempWorld::new("partial-actor-index");
+        let mut storage = LevelStorage::open(&world.0, &registry(), 4).unwrap();
+        let dim = DimensionType::Overworld;
+        let key = digp_key(dim.id(), 1, -1);
+        let index = [9i64.to_le_bytes().as_slice(), &[0xab]].concat();
+        storage.put(key.clone(), index.clone());
+        let (reply, replies) = unbounded();
+        storage.request_entities(dim, 1, -1, reply);
+        settle(&mut storage);
+        assert!(matches!(replies.try_recv().unwrap().3, Err(StorageError::Malformed("actor ID list"))));
+        assert!(storage.load_entities(dim, 1, -1).is_err());
+        assert_eq!(storage.get(&key).unwrap(), Some(index));
+    }
+
+    #[test]
+    fn closing_tries_again_after_an_attempt_that_failed_before_there_was_space() {
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        disk.set_full(true);
+        storage.put(player_key("someone"), b"stored".to_vec());
+        assert!(storage.flush_blocking().is_err());
+        storage.driver.leave_failed_attempt();
+
+        disk.set_full(false);
+        storage.close().unwrap();
+        assert_eq!(on_full_disk(&disk).get(&player_key("someone")).unwrap(), Some(b"stored".to_vec()));
+    }
+
+    #[test]
+    fn closing_writes_what_is_left_without_asking_for_spare_space() {
+        let registry = registry();
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let files = disk.clone();
+        let reopen = Box::new(move || LevelDb::open_with(files.clone(), options(4)).map_err(database_error));
+        let missing = std::env::temp_dir().join("chorus-level-test-no-spare-space");
+        let mut storage = LevelStorage::with_database(reopen().unwrap(), missing, false, reopen, &registry).unwrap();
+        disk.set_full(true);
+        storage.save_chunk(DimensionType::Overworld, &stone_chunk(&registry, 0), 0).unwrap();
+        assert!(storage.flush_blocking().is_err());
+
+        disk.set_full(false);
+        assert!(storage.flush_blocking().is_err(), "the test file can't be written");
+        storage.close().unwrap();
+        assert!(stone_at(&mut on_full_disk(&disk), 0));
+    }
+
+    #[test]
+    fn a_chunk_load_waits_while_the_database_cannot_be_opened_again() {
+        let registry = registry();
+        let overworld = DimensionType::Overworld;
+        let disk = FullDisk::default();
+        LevelStorage::create_files(&disk);
+        let mut storage = on_full_disk(&disk);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 0), 0).unwrap();
+        storage.flush_blocking().unwrap();
+        disk.set_full(true);
+        storage.save_chunk(overworld, &stone_chunk(&registry, 1), 0).unwrap();
+        assert!(storage.flush_blocking().is_err());
+
+        let (reply, replies) = unbounded();
+        storage.request_chunk(overworld, overworld.definition(), 0, 0, reply);
+        settle_briefly(&mut storage);
+        assert!(replies.is_empty(), "an error would have the chunk generated anew");
+        disk.set_full(false);
+        storage.flush_blocking().unwrap();
+        drive_until(&mut storage, |_| !replies.is_empty());
+        assert!(replies.try_recv().unwrap().2.unwrap().is_some());
+        assert!(stone_at(&mut storage, 1));
     }
 
     #[test]

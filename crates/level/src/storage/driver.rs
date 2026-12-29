@@ -1,13 +1,14 @@
-use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_entities, decode_stored_actors, digp_key, player_key};
+use super::codec::{ChunkCodec, Unresolved, UnresolvedBlocks, actor_key, chunk_keys, chunk_position, decode_stored_actor, digp_key, is_chunk_key, player_key, unreadable_chunk_key};
 use super::level_data::{LevelData, read_level_data, write_level_data};
-use super::{EntitiesResult, HoldState, LoadResult, PlayerRead, StorageResult, StoredActors, database_error};
+use super::{EntitiesResult, HoldState, LoadResult, PlayerRead, StorageError, StorageResult, StoredActors, WriteFailure, database_error, read_error};
+use crate::chunk::Chunk;
 use crate::dimension_definition::DimensionDefinition;
 use crate::dimension_type::DimensionType;
-use bevy_leveldb::{BatchOp, Drive, JobRunner, Lending, LevelDb, ReadOptions, Ticket, TicketValue, WriteBatch};
+use bevy_leveldb::{BatchOp, Drive, JobRunner, Lending, LevelDb, Property, ReadOptions, Ticket, TicketValue, WriteBatch};
 use bevy_tasks::{AsyncComputeTaskPool, IoTaskPool};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
@@ -16,6 +17,9 @@ use tracing::{error, info};
 
 const BLOCKING_SLICE: Duration = Duration::from_millis(5);
 const BLOCKING_POLL: Duration = Duration::from_micros(200);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
+const FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+const RECOVERY_SPACE: usize = 8 * 1024 * 1024;
 
 pub(super) enum Request {
     Load {
@@ -46,22 +50,30 @@ pub(super) enum Request {
 type Values = Vec<Option<Vec<u8>>>;
 
 struct Read {
+    keys: Vec<Vec<u8>>,
     ticket: Ticket<Values>,
     held: Vec<(usize, Option<Vec<u8>>)>,
 }
 
-impl Read {
-    fn patch(held: Vec<(usize, Option<Vec<u8>>)>, mut values: Values) -> Values {
-        for (index, value) in held {
-            values[index] = value;
-        }
-        values
-    }
+struct Write {
+    ticket: Ticket<()>,
+    batch: WriteBatch,
+}
 
-    fn take(&mut self, db: &mut LevelDb) -> Option<StorageResult<Values>> {
-        let result = db.take(&mut self.ticket)?;
-        Some(result.map(|values| Self::patch(std::mem::take(&mut self.held), values)).map_err(database_error))
-    }
+pub(super) type Reopen = Box<dyn Fn() -> StorageResult<LevelDb> + Send + Sync>;
+
+enum Recovery {
+    Waiting,
+    Closed,
+    Opening(Ticket<Option<String>>),
+    Writing,
+}
+
+struct Failure {
+    error: String,
+    recovery: Recovery,
+    next_try: Instant,
+    reported: Instant,
 }
 
 struct PlayerBackup {
@@ -73,6 +85,20 @@ struct PlayerBackup {
 enum EntityStage {
     Ids(Read),
     Actors(Read),
+    /// The normal path remains one batched read. Only a failed read needs this
+    /// bounded salvage pass, so one damaged table does not hide healthy actors.
+    Salvage { offset: usize, reads: Vec<Read>, actors: StoredActors },
+}
+
+const ACTOR_SALVAGE_WINDOW: usize = 16;
+
+impl EntityStage {
+    fn reads_mut(&mut self) -> &mut [Read] {
+        match self {
+            Self::Ids(read) | Self::Actors(read) => std::slice::from_mut(read),
+            Self::Salvage { reads, .. } => reads,
+        }
+    }
 }
 
 struct EntityLoad {
@@ -84,16 +110,64 @@ struct EntityLoad {
     reply: Sender<EntitiesResult>,
 }
 
-struct Decode {
-    values: Values,
-    definition: DimensionDefinition,
+struct UnreadableChunk {
+    dimension: DimensionType,
     x: i32,
     z: i32,
-    reply: Sender<LoadResult>,
+    error: String,
+    records: Vec<(Vec<u8>, Vec<u8>)>,
+    lost: usize,
+}
+
+struct Decode {
+    load: Load,
+    values: Values,
+}
+
+impl Decode {
+    fn run(self, codec: &ChunkCodec, unreadable: &Sender<UnreadableChunk>) {
+        let Load {
+            read,
+            dimension,
+            definition,
+            x,
+            z,
+            reply,
+        } = self.load;
+        let result = codec.decode_chunk(definition, x, z, &self.values);
+        if let Err(err) = &result {
+            // Sent before the reply, so it is kept before the chunk can be generated and saved anew.
+            let _ = unreadable.send(UnreadableChunk::new(dimension, x, z, err, read.keys, self.values));
+        }
+        let _ = reply.send((x, z, result));
+    }
+}
+
+impl UnreadableChunk {
+    fn new(dimension: DimensionType, x: i32, z: i32, error: &StorageError, keys: Vec<Vec<u8>>, values: Values) -> Self {
+        Self {
+            dimension,
+            x,
+            z,
+            error: error.to_string(),
+            records: keys.into_iter().zip(values).filter_map(|(key, value)| Some((key, value?))).collect(),
+            lost: 0,
+        }
+    }
+}
+
+/// Reads the records of a damaged chunk one by one, to keep those that are still readable.
+struct Salvage {
+    load: Load,
+    error: StorageError,
+    reads: Vec<Read>,
+    records: Vec<(Vec<u8>, Vec<u8>)>,
+    lost: usize,
 }
 
 struct Load {
     read: Read,
+    dimension: DimensionType,
     definition: DimensionDefinition,
     x: i32,
     z: i32,
@@ -144,29 +218,59 @@ struct Store {
 }
 
 impl Store {
-    fn read(&mut self, keys: Vec<Vec<u8>>) -> Read {
-        let held = match self.overlay.0.is_empty() {
+    fn held(&self, keys: &[Vec<u8>]) -> Vec<(usize, Option<Vec<u8>>)> {
+        match self.overlay.0.is_empty() {
             true => Vec::new(),
             false => (keys.iter().enumerate()).filter_map(|(index, key)| Some((index, self.overlay.0.get(key)?.clone()))).collect(),
-        };
-        let ticket = self.db.get_many_with(keys, ReadOptions::default().wait_for_pending_writes(true));
-        Read { ticket, held }
+        }
+    }
+
+    fn request(&mut self, keys: &[Vec<u8>]) -> Ticket<Values> {
+        self.db.get_many_with(keys, ReadOptions::default().wait_for_pending_writes(true))
+    }
+
+    fn read(&mut self, keys: Vec<Vec<u8>>) -> Read {
+        Read {
+            held: self.held(&keys),
+            ticket: self.request(&keys),
+            keys,
+        }
+    }
+
+    /// A write that failed after the read was made is in the overlay by now, so that is looked at again.
+    fn patch(&self, held: Vec<(usize, Option<Vec<u8>>)>, keys: &[Vec<u8>], mut values: Values) -> Values {
+        for (index, value) in held.into_iter().chain(self.held(keys)) {
+            values[index] = value;
+        }
+        values
+    }
+
+    fn take(&mut self, read: &mut Read) -> Option<StorageResult<Values>> {
+        let result = self.db.take(&mut read.ticket)?;
+        Some(result.map(|values| self.patch(std::mem::take(&mut read.held), &read.keys, values)).map_err(read_error))
     }
 }
 
 pub(super) struct Driver {
     store: Store,
+    path: PathBuf,
     folder: Option<PathBuf>,
+    reopen: Reopen,
+    failure: Option<Failure>,
+    closing: bool,
     held_level_data: Option<LevelData>,
     codec: Arc<ChunkCodec>,
     queued_writes: Arc<AtomicUsize>,
     requests: Receiver<Request>,
     loads: Vec<Load>,
     decodes: VecDeque<Decode>,
+    salvages: Vec<Salvage>,
+    unreadable: (Sender<UnreadableChunk>, Receiver<UnreadableChunk>),
+    kept: HashSet<(DimensionType, i32, i32)>,
     players: Vec<(Read, Sender<PlayerRead>)>,
     entities: Vec<EntityLoad>,
     backups: Vec<PlayerBackup>,
-    writes: Vec<Ticket<()>>,
+    writes: VecDeque<Write>,
     compaction: Compaction,
     flush: Option<Ticket<()>>,
     hold: Hold,
@@ -193,12 +297,21 @@ fn first(values: Values) -> Option<Vec<u8>> {
     values.into_iter().next().flatten()
 }
 
-fn actor_keys(ids: &[u8]) -> Vec<Vec<u8>> {
-    ids.as_chunks::<8>().0.iter().map(|id| actor_key(id)).collect()
+fn actor_ids(list: &[u8]) -> StorageResult<Vec<i64>> {
+    let (ids, tail) = list.as_chunks::<8>();
+    if !tail.is_empty() {
+        return Err(StorageError::Malformed("actor ID list"));
+    }
+    Ok(ids.iter().map(|id| i64::from_le_bytes(*id)).collect())
+}
+
+fn actor_keys(ids: &[i64]) -> Vec<Vec<u8>> {
+    ids.iter().map(|id| actor_key(&id.to_le_bytes())).collect()
 }
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.keep_unreadable_chunks();
         while let Ok(request) = self.requests.try_recv() {
             match request {
                 Request::Write(batch) => {
@@ -209,25 +322,58 @@ impl Drop for Driver {
                 _ => {}
             }
         }
+        self.closing = true;
         self.release_held();
+        self.wait_for_writes();
+        self.recover_blocking();
+        self.give_up();
     }
 }
 
+fn check_space(folder: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+    let path = folder.join("db").join(format!(".chorus-write-probe-{}-{}", std::process::id(), NEXT_PROBE.fetch_add(1, Ordering::Relaxed)));
+    // Never truncate a pre-existing file, and keep the probe's memory cost small.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let block = [0u8; 32 * 1024];
+    let written = (0..RECOVERY_SPACE / block.len()).try_for_each(|_| file.write_all(&block)).and_then(|()| file.sync_data());
+    drop(file);
+    let removed = std::fs::remove_file(path);
+    written.and(removed)
+}
+
 impl Driver {
-    pub(super) fn new(db: LevelDb, folder: Option<PathBuf>, codec: Arc<ChunkCodec>, queued_writes: Arc<AtomicUsize>, requests: Receiver<Request>, reports: Receiver<Unresolved>) -> Self {
+    pub(super) fn new(
+        db: LevelDb,
+        path: PathBuf,
+        in_memory: bool,
+        reopen: Reopen,
+        codec: Arc<ChunkCodec>,
+        queued_writes: Arc<AtomicUsize>,
+        requests: Receiver<Request>,
+        reports: Receiver<Unresolved>,
+    ) -> Self {
         Self {
             store: Store { db, overlay: Overlay::default() },
-            folder,
+            folder: (!in_memory).then(|| path.clone()),
+            path,
+            reopen,
+            failure: None,
+            closing: false,
             held_level_data: None,
             codec,
             queued_writes,
             requests,
             loads: Vec::new(),
             decodes: VecDeque::new(),
+            salvages: Vec::new(),
+            unreadable: crossbeam_channel::unbounded(),
+            kept: HashSet::new(),
             players: Vec::new(),
             entities: Vec::new(),
             backups: Vec::new(),
-            writes: Vec::new(),
+            writes: VecDeque::new(),
             compaction: Compaction::Idle,
             flush: None,
             hold: Hold::Released,
@@ -259,7 +405,7 @@ impl Driver {
         }
         self.submit();
         let idle = self.store.db.wait_idle();
-        self.hold = Hold::Settling { idle, failed: false };
+        self.hold = Hold::Settling { idle, failed: self.failure.is_some() };
     }
 
     pub(super) fn release(&mut self) {
@@ -322,17 +468,25 @@ impl Driver {
     }
 
     fn write(&mut self, batch: WriteBatch) {
-        if self.is_held() {
+        if self.is_held() || self.failure.is_some() {
             self.store.overlay.apply(&batch);
         } else {
-            self.writes.push(self.store.db.write(batch));
+            self.submit_write(batch);
         }
     }
 
+    fn submit_write(&mut self, batch: WriteBatch) {
+        let ticket = self.store.db.write(batch.clone());
+        self.writes.push_back(Write { ticket, batch });
+    }
+
     fn write_overlay(&mut self) {
+        if self.failure.as_ref().is_some_and(|failure| !matches!(failure.recovery, Recovery::Writing)) {
+            return;
+        }
         let batch = self.store.overlay.take_batch();
         if !batch.is_empty() {
-            self.writes.push(self.store.db.write(batch));
+            self.submit_write(batch);
         }
     }
 
@@ -340,16 +494,230 @@ impl Driver {
         self.writes.len() + self.store.overlay.0.len()
     }
 
+    pub(super) fn write_failure(&self) -> Option<WriteFailure> {
+        let failure = self.failure.as_ref()?;
+        let mut unwritten = WriteFailure {
+            error: failure.error.clone(),
+            chunks: 0,
+            records: 0,
+            bytes: 0,
+        };
+        let mut count = |key: &[u8], value: usize| {
+            unwritten.chunks += usize::from(is_chunk_key(key));
+            unwritten.records += 1;
+            unwritten.bytes += key.len() + value;
+        };
+        for (key, value) in &self.store.overlay.0 {
+            count(key, value.as_ref().map_or(0, Vec::len));
+        }
+        for op in self.writes.iter().flat_map(|write| write.batch.iter()) {
+            match op {
+                BatchOp::Put { key, value } => count(key, value.len()),
+                BatchOp::Delete { key } => count(key, 0),
+            }
+        }
+        Some(unwritten)
+    }
+
+    /// Keeps `batch` and every write after it in the overlay, where reads find them, until the database accepts writes again.
+    fn fail(&mut self, error: String, batch: Option<WriteBatch>) {
+        if let Hold::Settling { failed, .. } | Hold::Draining { failed } | Hold::Settled { failed } = &mut self.hold {
+            *failed = true;
+        }
+        let mut unwritten = Overlay::default();
+        for batch in batch.into_iter().chain(self.writes.drain(..).map(|write| write.batch)) {
+            unwritten.apply(&batch);
+        }
+        unwritten.0.extend(std::mem::take(&mut self.store.overlay.0));
+        self.store.overlay = unwritten;
+
+        let now = Instant::now();
+        let reported = self.failure.as_ref().map(|failure| failure.reported);
+        self.failure = Some(Failure {
+            error,
+            recovery: Recovery::Waiting,
+            next_try: now + RECOVERY_INTERVAL,
+            reported: reported.unwrap_or(now),
+        });
+        if reported.is_none() {
+            self.report_failure();
+        }
+    }
+
+    fn report_failure(&self) {
+        if let Some(failure) = self.write_failure() {
+            error!(
+                "{} is NOT being saved: {failure}. Trying again every {} seconds; what is only in memory is lost if the server stops first",
+                self.path.display(),
+                RECOVERY_INTERVAL.as_secs()
+            );
+        }
+    }
+
+    fn give_up(&mut self) {
+        if let Some(failure) = self.write_failure().filter(|failure| failure.records > 0) {
+            error!("{} was closed without saving everything: {failure} and lost now", self.path.display());
+        }
+        self.failure = None;
+        self.store.overlay = Overlay::default();
+    }
+
+    fn collect_writes(&mut self) {
+        while let Some(write) = self.writes.front_mut() {
+            let Some(result) = self.store.db.take(&mut write.ticket) else { break };
+            let batch = self.writes.pop_front().map(|write| write.batch);
+            if let Err(err) = result {
+                self.fail(err.to_string(), batch);
+            }
+        }
+        if self.failure.as_ref().is_none_or(|failure| matches!(failure.recovery, Recovery::Writing))
+            && let Some(err) = self.store.db.error().map(ToString::to_string)
+        {
+            self.fail(err, None);
+        }
+    }
+
+    fn recover(&mut self) {
+        let held = self.is_held();
+        let now = Instant::now();
+        let Some(failure) = &mut self.failure else { return };
+        match &mut failure.recovery {
+            Recovery::Opening(ticket) => match self.store.db.take(ticket) {
+                None => {}
+                Some(Ok(_)) => failure.recovery = Recovery::Writing,
+                Some(Err(err)) => {
+                    failure.error = err.to_string();
+                    failure.recovery = Recovery::Closed;
+                    failure.next_try = now + RECOVERY_INTERVAL;
+                }
+            },
+            Recovery::Waiting | Recovery::Closed if !held && now >= failure.next_try => self.reopen(),
+            _ => {}
+        }
+        if !held && self.writes.is_empty() && matches!(&self.failure, Some(Failure { recovery: Recovery::Writing, .. })) {
+            if self.store.overlay.0.is_empty() {
+                self.failure = None;
+                info!("{} is being saved again, everything kept in memory was written", self.path.display());
+            } else {
+                self.write_overlay();
+            }
+        }
+        if let Some(failure) = &mut self.failure
+            && now.duration_since(failure.reported) >= FAILURE_REPORT_INTERVAL
+        {
+            failure.reported = now;
+            self.report_failure();
+        }
+    }
+
+    fn reopen(&mut self) {
+        let Some(failure) = &mut self.failure else { return };
+        let closed = matches!(failure.recovery, Recovery::Closed);
+        if !closed && self.store.db.error().is_none() {
+            failure.recovery = Recovery::Writing;
+            return;
+        }
+        if self.store.db.lent_jobs() + self.store.db.lent_io() > 0 {
+            return;
+        }
+        failure.next_try = Instant::now() + RECOVERY_INTERVAL;
+        // A database that refuses writes still answers reads, one that fails to open does not. Nothing is read anymore while closing.
+        if !self.closing
+            && let Some(Err(err)) = self.folder.as_deref().map(check_space)
+        {
+            failure.error = err.to_string();
+            return;
+        }
+        let ticket = self.store.db.close();
+        let _ = self.store.db.wait(ticket);
+        failure.recovery = match (self.reopen)() {
+            Ok(mut db) => {
+                db.set_queue_writes(true);
+                let opened = db.property(Property::NumFilesAtLevel(0));
+                self.store.db = db;
+                Recovery::Opening(opened)
+            }
+            Err(err) => {
+                failure.error = err.to_string();
+                Recovery::Closed
+            }
+        };
+        let reads = (self.loads.iter_mut().map(|load| &mut load.read))
+            .chain(self.players.iter_mut().map(|(read, _)| read))
+            .chain(self.entities.iter_mut().flat_map(|load| load.stage.reads_mut()))
+            .chain(self.backups.iter_mut().map(|backup| &mut backup.read))
+            .chain(self.salvages.iter_mut().flat_map(|salvage| &mut salvage.reads));
+        for read in reads {
+            // What is held back may be written, and gone from the overlay, before the new answer arrives.
+            read.held.extend(self.store.held(&read.keys));
+            read.ticket = self.store.request(&read.keys);
+        }
+        self.flush = None;
+        if matches!(self.compaction, Compaction::Running(..)) {
+            self.start_compaction();
+        }
+    }
+
+    fn recover_blocking(&mut self) {
+        if self.is_held() || self.failure.is_none() {
+            return;
+        }
+        self.store.db.set_lending(Lending::Off);
+        while self.store.db.lent_jobs() + self.store.db.lent_io() > 0 {
+            self.step_blocking();
+        }
+        // An attempt that is already under way can have begun before there was space again.
+        for _ in 0..2 {
+            if let Some(failure) = &mut self.failure {
+                failure.next_try = Instant::now();
+            }
+            loop {
+                self.recover();
+                match self.failure.as_ref().map(|failure| &failure.recovery) {
+                    Some(Recovery::Opening(_)) => self.step_blocking(),
+                    Some(Recovery::Writing) => self.wait_for_writes(),
+                    Some(Recovery::Waiting | Recovery::Closed) => break,
+                    None => return,
+                }
+            }
+        }
+    }
+
+    /// Leaves an attempt to open the database again that has failed, but hasn't been looked at yet.
+    #[cfg(test)]
+    pub(super) fn leave_failed_attempt(&mut self) {
+        if let Some(failure) = &mut self.failure {
+            failure.next_try = Instant::now();
+        }
+        self.recover();
+        while self.store.db.error().is_none() {
+            self.step_blocking();
+        }
+    }
+
+    fn can_read(&self) -> bool {
+        !matches!(
+            &self.failure,
+            Some(Failure {
+                recovery: Recovery::Opening(_) | Recovery::Closed,
+                ..
+            })
+        )
+    }
+
     pub(super) fn has_work(&self) -> bool {
         let compacting = matches!(self.compaction, Compaction::Running(..));
         !self.requests.is_empty()
             || !self.loads.is_empty()
             || !self.decodes.is_empty()
+            || !self.salvages.is_empty()
+            || !self.unreadable.1.is_empty()
             || !self.players.is_empty()
             || !self.entities.is_empty()
             || !self.backups.is_empty()
             || !self.writes.is_empty()
             || compacting
+            || self.failure.is_some()
             || self.flush.is_some()
             || !self.reports.is_empty()
             || matches!(self.hold, Hold::Settling { .. } | Hold::Draining { .. })
@@ -387,8 +755,8 @@ impl Driver {
 
     fn decode(&mut self, deadline: Instant) {
         while Instant::now() < deadline {
-            let Some(Decode { values, definition, x, z, reply }) = self.decodes.pop_front() else { return };
-            let _ = reply.send((x, z, self.codec.decode_chunk(definition, x, z, &values)));
+            let Some(decode) = self.decodes.pop_front() else { return };
+            decode.run(&self.codec, &self.unreadable.0);
         }
     }
 
@@ -415,10 +783,18 @@ impl Driver {
             match request {
                 Request::Load { dimension, definition, x, z, reply } => {
                     let read = self.store.read(chunk_keys(dimension.id(), x, z, definition));
-                    self.loads.push(Load { read, definition, x, z, reply });
+                    self.loads.push(Load {
+                        read,
+                        dimension,
+                        definition,
+                        x,
+                        z,
+                        reply,
+                    });
                 }
                 Request::Write(batch) => {
                     self.queued_writes.fetch_sub(1, Ordering::Relaxed);
+                    self.keep_unreadable_chunks();
                     self.write(batch);
                 }
                 Request::LevelData(data) => self.save_level_data(&data),
@@ -445,61 +821,181 @@ impl Driver {
         }
     }
 
+    fn keep_unreadable_chunks(&mut self) {
+        while let Ok(chunk) = self.unreadable.1.try_recv() {
+            self.keep_unreadable(chunk);
+        }
+    }
+
     #[tracing::instrument(name = "level", skip_all)]
-    pub(super) fn collect(&mut self) {
-        let (store, codec, decodes) = (&mut self.store, &self.codec, &mut self.decodes);
+    fn keep_unreadable(&mut self, chunk: UnreadableChunk) {
+        let UnreadableChunk {
+            dimension,
+            x,
+            z,
+            error,
+            records,
+            lost,
+        } = chunk;
+        if !self.kept.insert((dimension, x, z)) {
+            return;
+        }
+        let mut batch = WriteBatch::new();
+        for (key, value) in &records {
+            batch.put(unreadable_chunk_key(key), value);
+        }
+        let lost = match lost {
+            0 => String::new(),
+            lost => format!(", {lost} more could not be read"),
+        };
+        error!(
+            "chunk ({x}, {z}) in {} of {} is unreadable: {error}. Its {} stored records are kept in the database under their keys prefixed with \"unreadable_chunk_\"{lost}",
+            dimension.name(),
+            self.path.display(),
+            records.len()
+        );
+        if !batch.is_empty() {
+            self.write(batch);
+        }
+    }
+
+    fn collect_loads(&mut self) {
         let pool = compute_pool();
-        self.loads.retain_mut(|load| {
-            let Some(result) = load.read.take(&mut store.db) else { return true };
-            let (definition, x, z, reply) = (load.definition, load.x, load.z, load.reply.clone());
-            match result {
-                Ok(values) => match pool {
-                    Some(pool) => {
-                        let codec = codec.clone();
-                        pool.spawn(async move {
-                            let _ = reply.send((x, z, codec.decode_chunk(definition, x, z, &values)));
-                        })
-                        .detach();
-                    }
-                    None => decodes.push_back(Decode { values, definition, x, z, reply }),
-                },
-                Err(err) => {
-                    let _ = reply.send((x, z, Err(err)));
+        let mut results = Vec::new();
+        let answered = |load: &mut Load| {
+            let result = self.store.take(&mut load.read);
+            let answered = result.is_some();
+            results.extend(result);
+            answered
+        };
+        let loads: Vec<Load> = self.loads.extract_if(.., answered).collect();
+        for (load, result) in loads.into_iter().zip(results) {
+            match (result, pool) {
+                (Ok(values), Some(pool)) => {
+                    let (codec, unreadable) = (self.codec.clone(), self.unreadable.0.clone());
+                    pool.spawn(async move { Decode { load, values }.run(&codec, &unreadable) }).detach();
+                }
+                (Ok(values), None) => self.decodes.push_back(Decode { load, values }),
+                (Err(error @ StorageError::Corrupted(_)), _) => {
+                    let reads = load.read.keys.iter().map(|key| self.store.read(vec![key.clone()])).collect();
+                    self.salvages.push(Salvage {
+                        load,
+                        error,
+                        reads,
+                        records: Vec::new(),
+                        lost: 0,
+                    });
+                }
+                (Err(err), _) => {
+                    let _ = load.reply.send((load.x, load.z, Err(err)));
                 }
             }
-            false
-        });
+        }
+    }
+
+    fn collect_salvages(&mut self) {
+        for index in (0..self.salvages.len()).rev() {
+            let salvage = &mut self.salvages[index];
+            salvage.reads.retain_mut(|read| {
+                match self.store.take(read) {
+                    None => return true,
+                    Some(Ok(values)) => salvage.records.extend(first(values).map(|value| (std::mem::take(&mut read.keys[0]), value))),
+                    Some(Err(_)) => salvage.lost += 1,
+                }
+                false
+            });
+            if salvage.reads.is_empty() {
+                let Salvage { load, error, records, lost, .. } = self.salvages.swap_remove(index);
+                self.keep_unreadable(UnreadableChunk {
+                    dimension: load.dimension,
+                    x: load.x,
+                    z: load.z,
+                    error: error.to_string(),
+                    records,
+                    lost,
+                });
+                let _ = load.reply.send((load.x, load.z, Err(error)));
+            }
+        }
+    }
+
+    #[tracing::instrument(name = "level", skip_all)]
+    pub(super) fn collect(&mut self) {
+        while let Ok(report) = self.reports.try_recv() {
+            self.unresolved.report(report);
+        }
+        self.keep_unreadable_chunks();
+        self.collect_writes();
+        self.recover();
+        if !self.can_read() {
+            return;
+        }
+        self.collect_loads();
+        self.collect_salvages();
+        let store = &mut self.store;
         self.players.retain_mut(|(read, reply)| {
-            let Some(result) = read.take(&mut store.db) else { return true };
+            let Some(result) = store.take(read) else { return true };
             let _ = reply.send(result.map(first));
             false
         });
         self.entities.retain_mut(|load| {
             let (dimension, x, z) = (load.dimension, load.x, load.z);
             let result = match &mut load.stage {
-                EntityStage::Ids(read) => match read.take(&mut store.db).map(|result| result.map(first)) {
+                EntityStage::Ids(read) => match store.take(read).map(|result| result.map(first)) {
                     None => return true,
-                    Some(Ok(Some(ids))) => {
-                        load.ids = ids.as_chunks::<8>().0.iter().map(|id| i64::from_le_bytes(*id)).collect();
-                        load.stage = EntityStage::Actors(store.read(actor_keys(&ids)));
-                        return true;
+                    Some(Ok(Some(list))) => {
+                        match actor_ids(&list) {
+                            Err(err) => Err(err),
+                            Ok(ids) => {
+                                load.stage = EntityStage::Actors(store.read(actor_keys(&ids)));
+                                load.ids = ids;
+                                return true;
+                            }
+                        }
                     }
                     Some(Ok(None)) => Ok(StoredActors::default()),
                     Some(Err(err)) => Err(err),
                 },
-                EntityStage::Actors(read) => match read.take(&mut store.db) {
+                EntityStage::Actors(read) => match store.take(read) {
                     None => return true,
-                    Some(values) => values.map(|values| StoredActors {
-                        actors: decode_stored_actors(&load.ids, values),
+                    Some(Ok(values)) => Ok(StoredActors {
+                        actors: load.ids.iter().copied().zip(values).filter_map(|(id, data)| decode_stored_actor(id, data)).collect()
                     }),
+                    Some(Err(err)) => {
+                        error!("failed to read actors of chunk ({x}, {z}) in {} as a batch: {err}; reading individual records", dimension.name());
+                        load.stage = EntityStage::Salvage { offset: 0, reads: Vec::new(), actors: StoredActors::default() };
+                        return true;
+                    }
                 },
+                EntityStage::Salvage { offset, reads, actors } => {
+                    while let Some(read) = reads.last_mut() {
+                        let Some(result) = store.take(read) else { return true };
+                        let id = load.ids[*offset];
+                        match result {
+                            Ok(values) => actors.actors.extend(decode_stored_actor(id, first(values))),
+                            Err(err) => {
+                                error!("failed to read actor {id} of chunk ({x}, {z}) in {}, preserving its record: {err}", dimension.name());
+                                actors.actors.push((id, None));
+                            }
+                        }
+                        reads.pop();
+                        *offset += 1;
+                    }
+                    if *offset == load.ids.len() {
+                        Ok(std::mem::take(actors))
+                    } else {
+                        // Pop from the end while preserving the original order of actor IDs.
+                        reads.extend(load.ids[*offset..].iter().take(ACTOR_SALVAGE_WINDOW).rev().map(|id| store.read(vec![actor_key(&id.to_le_bytes())])));
+                        return true;
+                    }
+                }
             };
             let _ = load.reply.send((dimension, x, z, result));
             false
         });
         let mut backups = Vec::new();
         self.backups.retain_mut(|backup| {
-            let Some(result) = backup.read.take(&mut store.db) else { return true };
+            let Some(result) = store.take(&mut backup.read) else { return true };
             match result.map(first) {
                 Ok(None) => {
                     let mut batch = WriteBatch::new();
@@ -514,18 +1010,7 @@ impl Driver {
         for batch in backups {
             self.write(batch);
         }
-        let (db, hold) = (&mut self.store.db, &mut self.hold);
-        self.writes.retain_mut(|ticket| match db.take(ticket) {
-            None => true,
-            Some(Ok(())) => false,
-            Some(Err(err)) => {
-                error!("failed to write to disk: {err}");
-                if let Hold::Settling { failed, .. } = hold {
-                    *failed = true;
-                }
-                false
-            }
-        });
+        let db = &mut self.store.db;
         if let Compaction::Running(ticket, started) = &mut self.compaction
             && let Some(result) = db.take(ticket)
         {
@@ -542,9 +1027,6 @@ impl Driver {
                 error!("failed to flush the database: {err}");
             }
             self.flush = None;
-        }
-        while let Ok(report) = self.reports.try_recv() {
-            self.unresolved.report(report);
         }
     }
 
@@ -579,20 +1061,51 @@ impl Driver {
 
     pub(super) fn get_many(&mut self, keys: Vec<Vec<u8>>) -> StorageResult<Values> {
         self.submit();
-        let Read { ticket, held } = self.store.read(keys);
-        Ok(Read::patch(held, self.wait(ticket)?))
+        let Read { keys, ticket, held } = self.store.read(keys);
+        let values = self.wait(ticket)?;
+        self.collect_writes();
+        Ok(self.store.patch(held, &keys, values))
+    }
+
+    pub(super) fn load_chunk(&mut self, dimension: DimensionType, definition: DimensionDefinition, x: i32, z: i32) -> StorageResult<Option<Chunk>> {
+        let keys = chunk_keys(dimension.id(), x, z, definition);
+        let values = self.get_many(keys.clone())?;
+        let result = self.codec.decode_chunk(definition, x, z, &values);
+        if let Err(err) = &result {
+            self.keep_unreadable(UnreadableChunk::new(dimension, x, z, err, keys, values));
+        }
+        result
     }
 
     pub(super) fn load_entities(&mut self, dimension: DimensionType, x: i32, z: i32) -> StorageResult<Vec<nbtx::Value>> {
-        match self.get(digp_key(dimension.id(), x, z))? {
-            Some(ids) => decode_entities(self.get_many(actor_keys(&ids))?),
-            None => Ok(Vec::new()),
+        let Some(list) = self.get(digp_key(dimension.id(), x, z))? else { return Ok(Vec::new()) };
+        let ids = actor_ids(&list)?;
+        let mut actors = Vec::new();
+        match self.get_many(actor_keys(&ids)) {
+            Ok(values) => actors.extend(ids.into_iter().zip(values).filter_map(|(id, data)| decode_stored_actor(id, data)?.1)),
+            Err(batch_error) => {
+                error!("failed to read actors of chunk ({x}, {z}) as a batch: {batch_error}; reading individual records");
+                let mut any_answer = false;
+                for id in ids {
+                    match self.get(actor_key(&id.to_le_bytes())) {
+                        Ok(data) => {
+                            any_answer = true;
+                            actors.extend(decode_stored_actor(id, data).and_then(|(_, nbt)| nbt));
+                        }
+                        Err(err) => error!("failed to read actor {id} of chunk ({x}, {z}): {err}"),
+                    }
+                }
+                if !any_answer {
+                    return Err(batch_error);
+                }
+            }
         }
+        Ok(actors)
     }
 
     pub(super) fn chunk_positions(&mut self, dimension: DimensionType) -> StorageResult<Vec<(i32, i32)>> {
         self.submit();
-        self.wait_for_writes()?;
+        self.wait_for_writes();
         let id = dimension.id();
         let mut positions = HashSet::new();
         let mut entries = self.store.db.iter().read_options(ReadOptions::default().fill_cache(false));
@@ -644,22 +1157,19 @@ impl Driver {
         true
     }
 
-    fn wait_for_writes(&mut self) -> StorageResult<()> {
-        let mut result = Ok(());
-        for ticket in std::mem::take(&mut self.writes) {
+    fn wait_for_writes(&mut self) {
+        while let Some(Write { ticket, batch }) = self.writes.pop_front() {
             if let Err(err) = self.wait(ticket) {
-                if let Hold::Settling { failed, .. } = &mut self.hold {
-                    *failed = true;
-                }
-                result = result.and(Err(err));
+                self.fail(err.to_string(), Some(batch));
             }
         }
-        result
     }
 
     pub(super) fn flush_blocking(&mut self) -> StorageResult<()> {
         self.submit();
-        self.wait_for_writes()
+        self.wait_for_writes();
+        self.recover_blocking();
+        self.write_failure().map_or(Ok(()), |failure| Err(StorageError::Database(failure.to_string())))
     }
 
     #[tracing::instrument(name = "level", skip_all)]
@@ -676,8 +1186,11 @@ impl Driver {
     }
 
     pub(super) fn close(&mut self) -> StorageResult<()> {
+        self.closing = true;
         let flushed = self.flush_blocking();
         let ticket = self.store.db.close();
-        flushed.and(self.wait(ticket))
+        let closed = self.wait(ticket);
+        self.give_up();
+        flushed.and(closed)
     }
 }

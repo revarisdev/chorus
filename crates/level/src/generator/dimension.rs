@@ -18,7 +18,7 @@ use crate::generator::phase::Phase;
 use crate::level::Level;
 use crate::levels::{DimensionIndex, InLevel};
 use crate::light::{Chunks, Light, LightEngine, LightTable};
-use crate::storage::{LoadResult, StorageHandle};
+use crate::storage::{LoadResult, StorageError, StorageHandle, StorageResult};
 use crate::tick::ChunkPos;
 use crate::tick::{PendingTick, TickArea, TickRegion, TickScheduler};
 use crate::tick_world::{BlockSwap, BlockSwaps, Gate, TickChange, block_in, chunk_is_tickable};
@@ -157,6 +157,7 @@ pub struct Dimension {
     events: Vec<ChunkEvent>,
     events_base: u64,
     failed_saves: HashSet<(i32, i32)>,
+    protected: HashSet<(i32, i32)>,
     light: Option<LightEngine>,
     light_table: Option<Arc<LightTable>>,
     lighting: bool,
@@ -238,6 +239,7 @@ impl Dimension {
             events: Vec::new(),
             events_base: 0,
             failed_saves: HashSet::new(),
+            protected: HashSet::new(),
             light: None,
             light_table: None,
             lighting: true,
@@ -484,10 +486,9 @@ impl Dimension {
     }
 
     pub fn save_dirty_chunks(&self, stored: &StoredBlockEntities) {
-        let Some(storage) = &self.storage else { return };
         for (&position, chunk) in self.chunks.iter().filter(|(_, chunk)| chunk.is_dirty()) {
             let entities = stored.get(&position).map_or(&[][..], Vec::as_slice);
-            if let Err(err) = storage.save_chunk_with_ticks(self.dimension_type, chunk, entities, &self.snapshot_ticks(position), self.current_tick) {
+            if let Err(err) = self.write_chunk(position, chunk, entities, &self.snapshot_ticks(position)) {
                 error!("failed to save chunk ({}, {}) in {}: {err}", chunk.x, chunk.z, self.name());
             }
         }
@@ -504,14 +505,24 @@ impl Dimension {
             .count()
     }
 
+    fn write_chunk(&self, position: (i32, i32), chunk: &Chunk, entities: &[BlockEntity], ticks: &[PendingTick]) -> StorageResult<()> {
+        let Some(storage) = &self.storage else { return Ok(()) };
+        if self.protected.contains(&position) {
+            return Err(StorageError::Database("the chunk on disk could not be read; refusing to overwrite it".into()));
+        }
+        storage.save_chunk_with_ticks(self.dimension_type, chunk, entities, ticks, self.current_tick)
+    }
+
     fn save_chunk_with_ticks(&mut self, position: (i32, i32), entities: &[BlockEntity], ticks: &[PendingTick]) -> bool {
-        let (Some(storage), Some(chunk)) = (&self.storage, self.chunks.get_mut(&position)) else {
+        let Some(chunk) = self.chunks.get(&position).filter(|_| self.storage.is_some()) else {
             return false;
         };
-        match storage.save_chunk_with_ticks(self.dimension_type, chunk, entities, ticks, self.current_tick) {
+        match self.write_chunk(position, chunk, entities, ticks) {
             Ok(()) => {
-                chunk.mark_saved();
-                chunk.mark_stored();
+                if let Some(chunk) = self.chunks.get_mut(&position) {
+                    chunk.mark_saved();
+                    chunk.mark_stored();
+                }
                 self.failed_saves.remove(&position);
                 true
             }
@@ -609,8 +620,13 @@ impl Dimension {
                 Ok(None) if wanted => self.generator.request_chunk(x, z),
                 Ok(None) => {}
                 Err(err) => {
-                    warn!("failed to load chunk ({x}, {z}) in {}, regenerating it: {err}", self.name());
                     if wanted {
+                        if matches!(err, StorageError::Database(_)) {
+                            self.protected.insert((x, z));
+                            error!("failed to read chunk ({x}, {z}) in {}; generating temporary terrain without replacing the original: {err}", self.name());
+                        } else {
+                            warn!("failed to load chunk ({x}, {z}) in {}, regenerating it: {err}", self.name());
+                        }
                         self.generator.request_chunk(x, z);
                     }
                 }
@@ -679,8 +695,11 @@ impl Dimension {
             }
             candidates.remove(&position);
             if let Some(mut chunk) = self.chunks.remove(&position) {
+                // Actor ownership is handed off even when fallback terrain must not enter the cache.
                 self.unloaded.push((position, std::mem::take(chunk.actors_mut())));
-                self.keep_cold(position, chunk, ticks);
+                if !self.protected.remove(&position) {
+                    self.keep_cold(position, chunk, ticks);
+                }
             }
             self.ticks.drop_chunk(position);
             self.random_ticks.drop_chunk(position);
@@ -1140,5 +1159,45 @@ mod tests {
         drop(storage);
         let _ = std::fs::remove_dir_all(&path);
         assert_eq!(block, Some(BlockId(7)));
+    }
+
+    #[test]
+    fn a_chunk_the_database_could_not_read_is_not_saved_over() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let path = std::env::temp_dir().join(format!("chorus-unread-chunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut registry = chorus_block::block_registry::BlockRegistry::new();
+        registry.register_all(chorus_vanilla_data::DEFINITIONS.iter().copied());
+        let storage = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        let mut dimension = Dimension::new(DimensionType::Overworld, Toy).with_storage(storage.handle().clone());
+        let none = StoredBlockEntities::default();
+        for (x, error, saved) in [(0, StorageError::Database("io".into()), 0), (1, StorageError::Malformed("sub chunk"), 1)] {
+            let _ = dimension.loads.0.send((x, 0, Err(error)));
+            load(&mut dimension, x, 0);
+            dimension.persist_chunk(x, 0);
+            assert_eq!(dimension.save(&none), saved);
+            assert_eq!(storage.pending_writes(), saved);
+        }
+        assert_eq!(dimension.unsaved_count(), 1, "the unsaved chunk is still reported");
+        dimension.save_dirty_chunks(&none);
+        assert_eq!(storage.pending_writes(), 1);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn unloading_clean_protected_terrain_still_hands_off_its_actor_list() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let mut dimension = Dimension::new(DimensionType::Overworld, Toy);
+        dimension.set_chunk_cache(1.0);
+        dimension.set_focus(&[(3, 2)], 2, 12);
+        load(&mut dimension, 3, 2);
+        dimension.protected.insert((3, 2));
+        dimension.chunk_actors_mut(3, 2).unwrap().finish_loading(vec![117]);
+        assert_eq!(dimension.unload_chunks(|_, _| false, &mut StoredBlockEntities::default()), 1);
+        assert_eq!(dimension.cached_count(), 0);
+        let unloaded = dimension.take_unloaded();
+        let [((3, 2), actors)] = unloaded.as_slice() else { panic!("missing actor handoff"); };
+        assert_eq!(actors.unknown(), &[117]);
     }
 }

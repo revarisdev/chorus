@@ -31,7 +31,10 @@ fn save(context: &mut CommandContext) -> Result<(), CommandMessage> {
         return Err("this level is not saved to disk".into());
     }
     let saved = levels::save_levels(context.world_mut());
-    context.reply(format!("Saved {saved} chunks"));
+    if let Some(failure) = levels::write_failures(context.world()).first() {
+        return Err(format!("The world is not being written to disk: {failure}").into());
+    }
+    context.reply(format!("Saving {saved} chunks"));
     Ok(())
 }
 

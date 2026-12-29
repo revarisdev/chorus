@@ -74,7 +74,9 @@ pub fn shutdown(world: &mut bevy_ecs::prelude::World) {
     if save::resume_saves(world) {
         info!("resumed held saves before exiting");
     }
-    if let Some(saved) = save::save_world(world, save::SaveMode::Blocking) {
+    if let Some(saved) = save::save_world(world, save::SaveMode::Blocking)
+        && level::levels::write_failures(world).is_empty()
+    {
         info!("saved {saved} chunks before exiting");
     }
     if let Some(mut open) = world.get_resource_mut::<level::OpenStorages>() {
@@ -99,7 +101,14 @@ fn save_after_panic(world: &mut bevy_ecs::prelude::World) {
     if world.contains_resource::<level::DefaultLevel>() {
         save::resume_saves(world);
         if let Some(saved) = save::save_world(world, save::SaveMode::Blocking) {
-            warn!("saved {saved} chunks after a panic");
+            let failures = level::levels::write_failures(world);
+            if failures.is_empty() {
+                warn!("saved {saved} chunks after a panic");
+            } else {
+                for failure in failures {
+                    warn!("could not finish saving after a panic: {failure}");
+                }
+            }
         }
     }
     logger::flush();
