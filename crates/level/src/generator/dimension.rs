@@ -862,7 +862,8 @@ impl Dimension {
         self.block_swaps.swaps.iter().any(|swap| swap.pos == pos)
     }
 
-    pub(crate) fn has_pending_block_entity_swaps(&self) -> bool {
+    /// Whether block-entity mutations still await the native reconciliation stage.
+    pub fn has_pending_block_entity_swaps(&self) -> bool {
         !self.block_swaps.swaps.is_empty()
     }
 
