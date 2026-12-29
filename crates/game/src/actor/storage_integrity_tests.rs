@@ -382,3 +382,99 @@ fn transient_chunk_read_failure_does_not_drop_actors_staged_after_unload() {
     assert!(world.resource::<ActorLoading>().waiting_saves.is_empty());
     finish(world, directory);
 }
+
+#[test]
+fn a_ground_merge_waits_for_a_pending_actor_read_and_then_resumes() {
+    use crate::actor::item::{ITEM_KIND, ItemStackChanged, merge_item_entities};
+    use crate::actor::ticking::Active;
+    use crate::item::item_entity::ItemEntity;
+    use crate::item::item_stack::ItemStack;
+    use crate::registry::item_registry::ItemRegistry;
+    let (mut world, directory) = world_with_level("merge_pending");
+    world.resource_mut::<ActorRegistry>().register(ITEM_KIND);
+    world.run_system_once(ItemRegistry::init).unwrap();
+    world.init_resource::<bevy_ecs::message::Messages<ItemStackChanged>>();
+    finish_loading(&mut world);
+    let diamond = world.resource::<ItemRegistry>().get("minecraft:diamond").unwrap();
+    let item = |world: &mut World, id: i64, x: f32| {
+        let context = SpawnContext {
+            actor: ActorId { unique_id: id, runtime_id: id as u64 },
+            position: Vec3::new(x, 64.0, -3.25),
+            rotation: Vec2::ZERO,
+            velocity: Vec3::ZERO,
+            dimension: DimensionId(0),
+        };
+        let entity = ITEM_KIND.spawn_in_world(world, context);
+        let stack = ItemStack { id: diamond, count: 32, ..ItemStack::default() };
+        world.entity_mut(entity).insert((Active, ItemEntity::restore(stack, 0, 0)));
+        entity
+    };
+    let first = item(&mut world, 7, 31.9);
+    save_all_actors(&mut world);
+    load(&mut world, 2, -1);
+    let second = item(&mut world, 8, 32.1);
+    list_actors(&mut world);
+    // Request without driving the storage executor. Chunk terrain is present
+    // but its actor-list reply has not been consumed.
+    load_chunk_actors(&mut world);
+    assert!(world.resource::<ActorLoading>().is_pending(DimensionId(0), 2, -1));
+    assert!(!overworld(&mut world).get_chunk(2, -1).unwrap().actors().is_loaded());
+    let mut schedule = Schedule::default();
+    schedule.add_systems(merge_item_entities);
+    for _ in 0..10 {
+        schedule.run(&mut world);
+    }
+    assert_eq!(world.get::<ItemEntity>(first).unwrap().stack().count, 32);
+    assert_eq!(world.get::<ItemEntity>(second).unwrap().stack().count, 32);
+    assert!(!world.entity(first).contains::<Despawn>() && !world.entity(second).contains::<Despawn>());
+    // Ordinary autosave must not commit a new quantity against the old list.
+    save_all_actors(&mut world);
+    assert_eq!(stored(&mut world, 1), [7]);
+    assert!(stored(&mut world, 2).is_empty());
+    finish_loading(&mut world);
+    for _ in 0..10 {
+        schedule.run(&mut world);
+    }
+    assert_eq!([first, second].into_iter().filter(|&entity| !world.entity(entity).contains::<Despawn>()).count(), 1);
+    save_all_actors(&mut world);
+    let mut saved_tags = tags(&mut world, 1);
+    saved_tags.extend(tags(&mut world, 2));
+    let count: i32 = saved_tags.iter().filter_map(|nbt| {
+        match nbt.as_compound()?.get("Item".as_bytes())?.as_compound()?.get("Count".as_bytes()) {
+            Some(nbtx::Value::Byte(count)) => Some(i32::from(*count)),
+            _ => None,
+        }
+    }).sum();
+    assert_eq!(count, 64);
+    finish(world, directory);
+}
+
+#[test]
+fn an_unsettled_actor_list_is_not_a_successful_shutdown_or_backup_hold() {
+    let (mut world, directory) = world_with_level("pending_hold");
+    store(&world, 1, &[(5, stored_tag("test:mob", 5))]);
+    mob_at(&mut world, 7, FIRST);
+    let key = ChunkAddress { dimension: DimensionId(0), x: 1, z: -1 };
+    list_actors(&mut world);
+    overworld(&mut world).take_available();
+    world.init_resource::<ActorLoading>();
+    world.init_resource::<crate::save::SaveHold>();
+    world.resource_mut::<ActorLoading>().requested.insert(key);
+    leave_view(&mut world, 1);
+    save_unloaded_actors(&mut world);
+    assert!(world.resource::<ActorLoading>().waiting_saves.contains_key(&key));
+    assert!(!finish_actor_loads_with_timeout(&mut world, Duration::ZERO));
+    assert!(!crate::save::hold_saves_with_timeout(&mut world, Some(Duration::ZERO)));
+    assert_eq!(crate::save::query_hold(&world), crate::save::SaveQuery::NotHeld);
+    assert_eq!(crate::save::save_world_with_timeout(&mut world, crate::save::SaveMode::Blocking, Some(Duration::ZERO)), None);
+    assert_eq!(stored(&mut world, 1), [5]);
+    let failed = StorageError::Database("one unavailable read".to_owned());
+    world.resource::<ActorLoading>().sink.send((DimensionType::Overworld, 1, -1, Err(failed))).unwrap();
+    let storage = default_storage(&world).unwrap();
+    spawn_stored_actors(&mut world, &storage);
+    assert!(finish_actor_loads(&mut world));
+    assert_eq!(stored(&mut world, 1), [5, 7]);
+    assert!(crate::save::hold_saves(&mut world));
+    assert!(crate::save::resume_saves(&mut world));
+    finish(world, directory);
+}

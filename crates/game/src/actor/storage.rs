@@ -133,7 +133,7 @@ impl ActorLoading {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty() && self.requested.is_empty() && self.retry.is_empty()
+        self.queue.is_empty() && self.requested.is_empty() && self.retry.is_empty() && self.waiting_saves.is_empty()
     }
 
     fn push(&mut self, chunk: ChunkAddress) {
@@ -522,8 +522,12 @@ pub fn save_unloaded_actors(world: &mut World) {
     }
 }
 
-pub fn finish_actor_loads(world: &mut World) {
-    let Some(storage) = default_storage(world) else { return };
+pub fn finish_actor_loads(world: &mut World) -> bool {
+    finish_actor_loads_with_timeout(world, FINISH_LOADS_TIMEOUT)
+}
+
+pub(crate) fn finish_actor_loads_with_timeout(world: &mut World, timeout: Duration) -> bool {
+    let Some(storage) = default_storage(world) else { return true };
     list_actors(world);
     save_unloaded_actors(world);
     collect_available(world, true);
@@ -543,13 +547,16 @@ pub fn finish_actor_loads(world: &mut World) {
         spawn_stored_actors(world, &storage);
         let loading = world.resource::<ActorLoading>();
         if loading.is_empty() {
-            return;
+            return true;
         }
-        if started.elapsed() > FINISH_LOADS_TIMEOUT {
-            error!("gave up waiting for the actors of {} chunks before saving", loading.requested.len());
-            return;
+        if started.elapsed() >= timeout {
+            error!("incomplete actor save: {} active requests, {} retrying lists, {} staged batches; no durable completion", loading.requested.len(), loading.retry.len(), loading.waiting_saves.len());
+            return false;
         }
-        let Some(storage) = levels::default_storage_mut(world) else { return };
+        let Some(storage) = levels::default_storage_mut(world) else {
+            error!("incomplete actor save: default storage is unavailable");
+            return false;
+        };
         storage.drive_requests(Instant::now() + Duration::from_millis(1));
         if !storage.has_work() {
             std::thread::yield_now();

@@ -15,7 +15,7 @@ use crate::item::item_data::ItemData;
 use crate::item::item_entity::{DESPAWN_TICKS, ItemEntity, within_pickup_reach};
 use crate::item::item_stack::ItemStack;
 use crate::level::levels;
-use crate::level::{DimensionId, LevelStates};
+use crate::level::{DefaultLevel, DimensionAccess, DimensionId, Dimensions, Level, LevelStates};
 use crate::network::session::Session;
 use crate::network::session::state::SessionState;
 use crate::player::chunk_view::ChunkView;
@@ -29,7 +29,7 @@ use crate::server::ServerState;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
 use bevy_ecs::prelude::{Commands, Component, Entity, Has, Local, Mut, Query, Res, ResMut, With, Without, World};
 use glam::{Vec2, Vec3};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
 #[derive(Message, Clone, Copy, Debug)]
@@ -341,6 +341,9 @@ pub fn merge_item_entities(
     mut changed: MessageWriter<ItemStackChanged>,
     mut commands: Commands,
     mut ticks: Local<u32>,
+    default_level: Option<Res<DefaultLevel>>,
+    levels: Query<&Level>,
+    dimensions: Option<Dimensions>,
 ) {
     *ticks += 1;
     if *ticks < MERGE_INTERVAL_TICKS {
@@ -348,7 +351,30 @@ pub fn merge_item_entities(
     }
     *ticks = 0;
 
-    let located: Vec<(Entity, Bucket)> = items.iter().map(|(entity, _, _, transform, dimension)| (entity, bucket(*dimension, transform.position))).collect();
+    // In a persistent world every participant must already belong to a loaded
+    // actor list. Unlisted/new items and items crossing into an unread chunk
+    // wait until the next safe merge interval: autosave and unload cannot split
+    // their quantities between a normal batch and a deferred actor-list write.
+    let persistent = default_level.as_ref().is_some_and(|default| levels.get(default.0).is_ok_and(|level| level.storage().is_some()));
+    let mut members = HashMap::<(DimensionId, i32, i32), HashSet<Entity>>::new();
+    let located: Vec<(Entity, Bucket)> = items.iter().filter_map(|(entity, _, _, transform, dimension)| {
+        if persistent {
+            let address = (*dimension, (transform.position.x.floor() as i32) >> 4, (transform.position.z.floor() as i32) >> 4);
+            let listed = members.entry(address).or_insert_with(|| {
+                let actors = dimensions.as_ref()
+                    .and_then(|dimensions| dimensions.dimension(address.0))
+                    .and_then(|dimension| dimension.get_chunk(address.1, address.2))
+                    .map(|chunk| chunk.actors())
+                    .filter(|actors| actors.is_loaded());
+                actors.map_or_else(HashSet::new, |actors| actors.iter().map(|actor| actor.entity).collect())
+            });
+            if !listed.contains(&entity) {
+                return None;
+            }
+        }
+        Some((entity, bucket(*dimension, transform.position)))
+    }).collect();
+
     let mut removed = HashSet::new();
     for_each_nearby_pair(&located, |first, second| {
         if removed.contains(&first) || removed.contains(&second) {

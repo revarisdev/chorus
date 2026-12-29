@@ -4,7 +4,7 @@ use crate::command::context::CommandContext;
 use crate::command::parameter::{CommandEnum, CommandParameter};
 use crate::level::levels;
 use crate::registry::WORLDS_DIRECTORY;
-use crate::save::{SaveQuery, SavedFile, hold_saves, query_hold, resume_saves};
+use crate::save::{SaveHold, SaveQuery, SavedFile, hold_saves, query_hold, resume_saves};
 use crate::values;
 use chorus_core::permission::PermissionLevel;
 use std::path::Path;
@@ -40,7 +40,11 @@ fn save(context: &mut CommandContext) -> Result<(), CommandMessage> {
 
 fn hold(context: &mut CommandContext) -> Result<(), CommandMessage> {
     if !hold_saves(context.world_mut()) {
-        return Err("The command is already running".into());
+        return Err(if context.world().get_resource::<SaveHold>().is_some_and(SaveHold::is_held) {
+            "The command is already running"
+        } else {
+            "The save cannot be held until pending actor storage is ready; retry or check the storage error"
+        }.into());
     }
     context.reply("Saving...");
     Ok(())

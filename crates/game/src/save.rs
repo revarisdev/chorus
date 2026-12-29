@@ -11,15 +11,25 @@ pub enum SaveMode {
 }
 
 pub fn save_world(world: &mut World, mode: SaveMode) -> Option<usize> {
-    if mode == SaveMode::Blocking {
-        crate::actor::storage::finish_actor_loads(world);
-    }
+    save_world_with_timeout(world, mode, None)
+}
+
+pub(crate) fn save_world_with_timeout(world: &mut World, mode: SaveMode, timeout: Option<std::time::Duration>) -> Option<usize> {
+    let actor_save_ready = mode != SaveMode::Blocking || match timeout {
+        Some(timeout) => crate::actor::storage::finish_actor_loads_with_timeout(world, timeout),
+        None => crate::actor::storage::finish_actor_loads(world),
+    };
     crate::actor::storage::save_all_actors(world);
     world.trigger(LevelSaving);
     world.get_resource::<DefaultLevel>()?;
     match mode {
         SaveMode::Background => Some(levels::save_levels(world)).filter(|saved| *saved > 0),
-        SaveMode::Blocking => Some(levels::save_levels_blocking(world)),
+        SaveMode::Blocking => {
+            // Flush everything we can, but never report successful completion
+            // if there are still unsaved actor lists.
+            let saved = levels::save_levels_blocking(world);
+            actor_save_ready.then_some(saved)
+        }
     }
 }
 
@@ -144,7 +154,18 @@ fn set_held(world: &mut World, storages: &[Arc<StorageHandle>], change: fn(&mut 
 }
 
 pub fn hold_saves(world: &mut World) -> bool {
+    hold_saves_with_timeout(world, None)
+}
+
+pub(crate) fn hold_saves_with_timeout(world: &mut World, timeout: Option<std::time::Duration>) -> bool {
     if world.get_resource::<SaveHold>().is_none_or(SaveHold::is_held) {
+        return false;
+    }
+    let actors_ready = match timeout {
+        Some(timeout) => crate::actor::storage::finish_actor_loads_with_timeout(world, timeout),
+        None => crate::actor::storage::finish_actor_loads(world),
+    };
+    if !actors_ready {
         return false;
     }
     crate::actor::storage::save_all_actors(world);
