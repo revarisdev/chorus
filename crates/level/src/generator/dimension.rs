@@ -593,7 +593,7 @@ impl Dimension {
         let mut generated = Vec::new();
         while let Ok((x, z, result)) = self.loads.1.try_recv() {
             self.loading.remove(&(x, z));
-            let cancelled = self.cancelled.remove(&(x, z));
+            let wanted = !self.cancelled.remove(&(x, z)) && !self.chunks.contains_key(&(x, z));
             match result {
                 Ok(Some(mut chunk)) => {
                     if let std::collections::hash_map::Entry::Vacant(entry) = self.chunks.entry((x, z)) {
@@ -606,11 +606,11 @@ impl Dimension {
                     self.persist.remove(&(x, z));
                     generated.push((x, z));
                 }
-                Ok(None) if !cancelled => self.generator.request_chunk(x, z),
+                Ok(None) if wanted => self.generator.request_chunk(x, z),
                 Ok(None) => {}
                 Err(err) => {
                     warn!("failed to load chunk ({x}, {z}) in {}, regenerating it: {err}", self.name());
-                    if !cancelled {
+                    if wanted {
                         self.generator.request_chunk(x, z);
                     }
                 }
@@ -1104,5 +1104,41 @@ mod tests {
 
         dimension.set_focus(&[], 10, 0);
         assert_eq!(dimension.cached_count(), 0);
+    }
+
+    #[test]
+    fn a_second_request_for_a_new_chunk_does_not_replace_it() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::default);
+        let path = std::env::temp_dir().join(format!("chorus-second-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut registry = chorus_block::block_registry::BlockRegistry::new();
+        registry.register_all(chorus_vanilla_data::DEFINITIONS.iter().copied());
+        let mut storage = crate::storage::LevelStorage::open(&path, &registry, 4).unwrap();
+        let mut dimension = Dimension::new(DimensionType::Overworld, Toy).with_storage(storage.handle().clone());
+        let answer = |storage: &mut crate::storage::LevelStorage| {
+            for _ in 0..50 {
+                storage.drive_requests(Instant::now() + Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        dimension.request_chunk(3, 0);
+        answer(&mut storage);
+        dimension.tick();
+        dimension.request_chunk(3, 0);
+        let start = Instant::now();
+        while dimension.get_chunk(3, 0).is_none() {
+            dimension.tick();
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        assert!(dimension.set_block(BlockPos::new(50, 10, 5), 0, BlockId(7)));
+        answer(&mut storage);
+        for _ in 0..50 {
+            dimension.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let block = dimension.get_block(BlockPos::new(50, 10, 5), 0);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&path);
+        assert_eq!(block, Some(BlockId(7)));
     }
 }
