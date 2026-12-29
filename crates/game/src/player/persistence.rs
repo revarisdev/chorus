@@ -416,12 +416,12 @@ fn snapshot(entity: EntityRef, dead: bool, (transform, dimension, gamemode, inve
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct PlayerCapture {
-    pub attempt_failed: bool,
-    pub attempted: usize,
+pub struct PlayerCapture {
+    pub(crate) attempt_failed: bool,
+    pub(crate) attempted: usize,
     // A disconnected snapshot cannot be reconstructed from a despawned entity.
     // Block publication and re-admission instead of replacing it with stale data.
-    pub retired_failed: std::collections::HashSet<uuid::Uuid>,
+    pub(crate) retired_failed: std::collections::HashSet<uuid::Uuid>,
 }
 
 fn store(storage: &StorageHandle, identity: &PlayerIdentity, data: StorageResult<PlayerData>) -> bool {
