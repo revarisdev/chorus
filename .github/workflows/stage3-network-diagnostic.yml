@@ -1,0 +1,112 @@
+name: Stage 3 isolated networking diagnostic
+on:
+  push:
+    branches: ['diagnostic/stage3-network-actions']
+permissions:
+  contents: read
+jobs:
+  isolated-network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CANDIDATE: f7d7ce6a7c0c493d56160ec54e7c54e276599abe
+      LOCK_SHA256: 6e7c0da7fc0882ac1f4708e3f7389be1422c295b44d844b2e646a4d9f4841909
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Preflight isolated Linux network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          cat /etc/os-release
+          for tool in git rustup jq sudo unshare ip setpriv timeout cmake clang cc pkg-config sha256sum; do
+            command -v "$tool"
+          done
+          sudo -n unshare --net -- bash -euc '
+            ip link set lo up
+            ip -j link | jq -e '\''map(.ifname) == ["lo"]'\''
+            test -z "$(ip route show default)"
+            test -z "$(ip -6 route show default)"
+            ip -br addr
+          '
+      - name: Fetch only the exact candidate and verify identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/chorus-candidate"
+          git init --quiet "$src"
+          cd "$src"
+          git remote add origin https://github.com/revarisdev/chorus.git
+          git fetch --no-tags --depth=1 origin "$CANDIDATE"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git show -s --format='candidate=%H tree=%T'
+          printf '%s  Cargo.lock\n' "$LOCK_SHA256" | sha256sum -c -
+          grep -F '8916f33cfca372ec32bab0ffdc68ea04cb43bfdc' Cargo.toml
+          grep -F '015445200056336bc55d1e88f45b7eaaef4aff32' Cargo.toml
+          test -z "$(git status --porcelain)"
+      - name: Build original test binary with pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chorus-candidate"
+          rustup toolchain install 1.101.0 --profile minimal
+          rustc +1.101.0 --version --verbose
+          cargo +1.101.0 --version
+          cargo +1.101.0 test --locked --jobs 4 -p chorus_nethernet --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/chorus-build.jsonl"
+          exe=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "chorus_nethernet" and .profile.test == true and .executable != null) | .executable] | if length == 1 then .[0] else error("expected one test executable") end' "$RUNNER_TEMP/chorus-build.jsonl")
+          test -x "$exe"
+          printf '%s\n' "$exe" > "$RUNNER_TEMP/chorus-test-exe"
+          sha256sum "$exe"
+          printf '%s  Cargo.lock\n' "$LOCK_SHA256" | sha256sum -c -
+          git diff --exit-code
+      - name: Run each original case in a fresh loopback-only namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chorus-candidate"
+          exe=$(cat "$RUNNER_TEMP/chorus-test-exe")
+          sha256sum "$exe"
+          uid=$(id -u)
+          gid=$(id -g)
+          test "$uid" != 0
+          cases=(
+            the_server_list_counts_the_players_who_are_on
+            a_closed_http_session_gets_its_last_packets_and_then_leaves
+            a_closed_lan_session_gets_its_last_packets_and_then_leaves
+            a_stopping_server_sends_its_last_packets_to_a_silent_client
+          )
+          failures=0
+          printf '%s\n' '| Test | Exit | Result |' '| --- | --- | --- |' >> "$GITHUB_STEP_SUMMARY"
+          for name in "${cases[@]}"; do
+            log="$RUNNER_TEMP/$name.log"
+            printf '\n=== %s ===\n' "$name"
+            if sudo -n unshare --net -- bash -euc '
+              ip link set lo up
+              ip -j link | jq -e '\''map(.ifname) == ["lo"]'\''
+              test -z "$(ip route show default)"
+              test -z "$(ip -6 route show default)"
+              ip -br addr
+              exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs env -i PATH=/usr/bin:/bin HOME="$3" LANG=C.UTF-8 timeout --kill-after=10s 180s "$4" "tests::$5" --exact --test-threads=1 --nocapture
+            ' bash "$uid" "$gid" "$HOME" "$exe" "$name" > "$log" 2>&1; then
+              rc=0
+            else
+              rc=$?
+            fi
+            cat "$log"
+            if [ "$rc" -eq 0 ] && grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+              outcome=PASS
+            else
+              outcome=FAIL
+              failures=$((failures + 1))
+            fi
+            printf '%s exit=%s result=%s\n' "$name" "$rc" "$outcome"
+            printf '| `%s` | %s | %s |\n' "$name" "$rc" "$outcome" >> "$GITHUB_STEP_SUMMARY"
+          done
+          printf '%s  Cargo.lock\n' "$LOCK_SHA256" | sha256sum -c -
+          git diff --exit-code
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          printf 'Four-test diagnostic: %s/4 passed\n' "$((4 - failures))"
+          test "$failures" -eq 0
