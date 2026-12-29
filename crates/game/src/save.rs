@@ -20,6 +20,10 @@ pub fn save_world(world: &mut World, mode: SaveMode) -> Option<usize> {
 
 pub(crate) fn save_world_with_timeout(world: &mut World, mode: SaveMode, timeout: Option<Duration>) -> Option<usize> {
     if gameplay_mode(world) {
+        if world.get_resource::<CheckpointRequests>().is_some_and(|state| state.startup_failed) {
+            error!("checkpoint refused: gameplay metadata bootstrap failed");
+            return None;
+        }
         if mode == SaveMode::Background {
             request_checkpoint(world);
             return None;
@@ -109,8 +113,29 @@ impl Epoch {
 #[derive(Resource, Default)]
 pub(crate) struct CheckpointRequests {
     wanted: bool,
+    startup_failed: bool,
     retry_at: Option<Instant>,
     pending: Option<Epoch>,
+}
+
+pub(crate) fn prevent_gameplay_checkpoint(world: &mut World) {
+    world.init_resource::<CheckpointRequests>();
+    world.resource_mut::<CheckpointRequests>().startup_failed = true;
+}
+
+/// A panic may interrupt gameplay between the two halves of a transfer.
+/// Drain only previously submitted complete commit markers. Never attempt to
+/// manufacture a checkpoint from ECS state after an arbitrary tick panic.
+/// Returns whether the gameplay-mode panic policy handled this world.
+pub fn finish_gameplay_after_panic(world: &mut World) -> bool {
+    if !gameplay_mode(world) { return false }
+    resume_saves(world);
+    warn!("gameplay stopped during an incomplete tick; not capturing a new epoch after panic");
+    match levels::flush_levels(world) {
+        Ok(()) => warn!("previously submitted complete checkpoints settled; later gameplay was not captured"),
+        Err(err) => error!("previous checkpoint settlement incomplete: {err}; unsealed gameplay is not published"),
+    }
+    true
 }
 
 pub(crate) fn request_checkpoint(world: &mut World) {
@@ -169,6 +194,7 @@ fn capture_epoch(world: &mut World) -> StorageResult<Epoch> {
 pub(crate) fn process_checkpoint_requests(world: &mut World) {
     if !gameplay_mode(world) { return }
     world.init_resource::<CheckpointRequests>();
+    if world.resource::<CheckpointRequests>().startup_failed { return }
     if let Some(mut pending) = world.resource_mut::<CheckpointRequests>().pending.take() {
         match pending.poll() {
             Some(Ok(())) => info!("checkpoint committed: {} dirty chunks; actor and player capture complete", pending.saved),
@@ -563,6 +589,30 @@ mod tests {
         assert!(resume_saves(&mut world));
         assert_eq!(query_hold(&world), SaveQuery::NotHeld);
         drop(world);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn panic_recovery_does_not_capture_or_publish_an_incomplete_gameplay_tick() {
+        use crate::level::player_data::PlayerData;
+        let (mut world, folder) = gameplay_world("panic");
+        let mut data = PlayerData::from_nbt(&nbtx::Value::Compound(nbtx::Compound::new())).unwrap();
+        data.selected_slot = 1;
+        let storage = levels::default_level(&world).storage().cloned().unwrap();
+        storage.save_player("fixture", &data).unwrap();
+        assert!(save_world(&mut world, SaveMode::Blocking).is_some());
+        data.selected_slot = 2;
+        storage.save_player("fixture", &data).unwrap();
+        world.add_observer(|_: On<LevelSaving>| panic!("a new snapshot must not begin after a gameplay panic"));
+        assert!(finish_gameplay_after_panic(&mut world));
+        assert!(levels::default_storage_mut(&mut world).unwrap().close().is_err());
+        drop(storage);
+        drop(world);
+        let blocks = BlockRegistry::vanilla();
+        let mut reopened = LevelStorage::open(&folder, &blocks, 1).unwrap();
+        assert_eq!(reopened.load_player("fixture").unwrap().unwrap().selected_slot, 1);
+        reopened.close().unwrap();
+        drop(reopened);
         let _ = std::fs::remove_dir_all(folder);
     }
 }

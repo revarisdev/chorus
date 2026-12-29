@@ -98,7 +98,7 @@ pub fn shutdown(world: &mut bevy_ecs::prelude::World) {
 
 fn save_after_panic(world: &mut bevy_ecs::prelude::World) {
     let _tag = tracing::info_span!("shutdown").entered();
-    if world.contains_resource::<level::DefaultLevel>() {
+    if world.contains_resource::<level::DefaultLevel>() && !save::finish_gameplay_after_panic(world) {
         save::resume_saves(world);
         if let Some(saved) = save::save_world(world, save::SaveMode::Blocking) {
             let failures = level::levels::write_failures(world);

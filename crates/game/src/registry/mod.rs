@@ -249,6 +249,7 @@ pub fn add_default_dimensions(world: &mut World) {
     info!("\"{}\" spawn at {}", level.name, level.spawn);
     if let Err(err) = levels::save_level_data_blocking(world, entity) {
         error!("initial level metadata could not be saved; refusing to start gameplay: {err}");
+        crate::save::prevent_gameplay_checkpoint(world);
         world.write_message(AppExit::error());
     }
 }

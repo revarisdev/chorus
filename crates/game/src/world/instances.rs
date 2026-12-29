@@ -1,3 +1,4 @@
+use crate::actor::storage::ActorIdentifier;
 use crate::actor::viewers::Despawn;
 use crate::level::DimensionId;
 use crate::level::chunk::Chunk;
@@ -5,7 +6,7 @@ use crate::level::dimension_definition::DimensionDefinition;
 use crate::level::dimension_type::DimensionType;
 use crate::level::generator::dimension::{Dimension, Generator};
 use crate::level::generator::stock::void::VoidGenerator;
-use crate::level::storage::{LevelStorage, StorageResult};
+use crate::level::storage::{LevelStorage, StorageError, StorageResult};
 use crate::level::world_state::WorldState;
 use crate::level::{DimensionAccess, Dimensions, LevelDimensions, LevelStates, Levels, OpenStorages};
 use crate::player::{Player, Teleport};
@@ -143,7 +144,7 @@ pub struct Worlds<'w, 's> {
     instances: ResMut<'w, WorldInstances>,
     hold: Option<ResMut<'w, SaveHold>>,
     open: ResMut<'w, OpenStorages>,
-    occupants: Query<'w, 's, (Entity, &'static DimensionId, Has<Player>)>,
+    occupants: Query<'w, 's, (Entity, &'static DimensionId, Has<Player>, Has<ActorIdentifier>)>,
     commands: Commands<'w, 's>,
 }
 
@@ -154,6 +155,11 @@ impl Worlds<'_, '_> {
 
     pub fn create<G: Generator>(&mut self, builder: WorldBuilder<G>) -> StorageResult<DimensionId> {
         if let Some(folder) = &builder.folder {
+            if self.levels.default().storage().is_some_and(|storage| storage.is_gameplay())
+                && self.hold.as_ref().is_some_and(|hold| hold.is_held())
+            {
+                return Err(StorageError::Database("cannot create a persistent world while a checkpoint hold is requested or active".into()));
+            }
             self.open_storage(folder)?;
         }
         let id = DimensionId(FIRST_INSTANCE_ID.0 + self.instances.next);
@@ -207,10 +213,23 @@ impl Worlds<'_, '_> {
         let Some(index) = self.instances.live.iter().position(|(live, _)| *live == id) else {
             return false;
         };
+        if self.levels.default().storage().is_some_and(|storage| storage.is_gameplay())
+            && self.dimensions.dimension(id).is_some_and(Dimension::is_persistent)
+        {
+            if self.occupants.iter().any(|(_, dimension, player, actor)| *dimension == id && !player && actor) {
+                warn!("not unloading a persistent custom world with actors: custom-instance actor durability is not supported");
+                return false;
+            }
+            if self.dimensions.dimension(id).is_some_and(|dimension| dimension.unsaved_count() > 0) {
+                self.commands.queue(crate::save::request_checkpoint);
+                warn!("persistent world unload deferred until its dirty state has been captured; retry after checkpoint");
+                return false;
+            }
+        }
         let (_, level) = self.instances.live.swap_remove(index);
         let spawn = self.levels.default().spawn.as_vec3() + Vec3::new(0.5, 0.0, 0.5);
         let overworld = DimensionId::from(DimensionType::Overworld);
-        for (entity, dimension, player) in &self.occupants {
+        for (entity, dimension, player, _) in &self.occupants {
             if *dimension != id {
                 continue;
             }
